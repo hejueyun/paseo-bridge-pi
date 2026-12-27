@@ -22,7 +22,7 @@ http.createServer(async (request, response) => {
   const typed = messages.filter((m) => !/^(<automatic|\[Automatic\])/.test(text(m)));
   const last = typed.at(-1);
   const asked = typed.filter((m) => m.role === "user").at(-1);
-  fs.appendFileSync(process.env.LOG, `${JSON.stringify({ model, n: messages.length, last: messages.slice(-2).map((m) => `${m.role}: ${text(m).slice(0, 700)}`).join(" | ") })}\n`);
+  fs.appendFileSync(process.env.LOG, `${JSON.stringify({ model, said: typed.filter((m) => m.role === "user").slice(-2).map(text).join(" > "), n: messages.length, last: messages.slice(-2).map((m) => `${m.role}: ${text(m).slice(0, 700)}`).join(" | ") })}\n`);
   if (last.role === "user" && text(last).includes("FAIL")) return response.writeHead(400).end(JSON.stringify({ error: { message: "bad request" } }));
   response.writeHead(200, { "content-type": "text/event-stream" });
   const send = (delta, finish = null) => response.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);

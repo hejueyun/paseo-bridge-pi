@@ -22,7 +22,8 @@ const socketFor = (sessionFile: string) =>
 const PASEO_HOME = process.env.PASEO_HOME ?? path.join(os.homedir(), ".paseo");
 const PASEO_CONFIG = path.join(PASEO_HOME, "config.json");
 const SETTINGS = path.join(BRIDGE_DIR, "settings.json");
-const SHIM = path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), "shim", "pi-paseo-shim.js");
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SHIM = path.join(path.dirname(HERE), "shim", "pi-paseo-shim.js");
 
 // Paseo's pi adapter (dist/server/server/agent/providers/pi/agent.js) reads these out of notifications.
 const CAPTURE = "PASEO_ENTRY_CAPTURE";
@@ -66,16 +67,20 @@ function textOf(content: unknown): string {
 
 const userEntry = (entry: any) => ({ id: entry.id, parentId: entry.parentId ?? null, text: textOf(entry.message.content) });
 
-function paseo(args: string[]): Promise<{ code: number | null; output: string }> {
+const paseo = (args: string[]) => run("paseo", args);
+
+/** `output` is what it printed, `trouble` what it complained about: a warning there must not spoil the JSON. */
+function run(command: string, args: string[]): Promise<{ code: number | null; output: string; trouble: string }> {
   return new Promise((resolve) => {
-    const child = spawn("paseo", args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
     let output = "";
-    child.stdout.on("data", (chunk) => (output += chunk));
-    child.stderr.on("data", (chunk) => (output += chunk));
-    child.on("error", (error) => resolve({ code: null, output: String(error) }));
+    let trouble = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => (output += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk) => (trouble += chunk));
+    child.on("error", (error) => resolve({ code: null, output: "", trouble: String(error) }));
     child.on("close", (code) => {
-      log(`paseo ${args.join(" ")} -> ${code}: ${output.trim().slice(0, 300)}`);
-      resolve({ code, output });
+      log(`${command} ${args.join(" ")} -> ${code}: ${(output + trouble).trim().slice(0, 300)}`);
+      resolve({ code, output, trouble });
     });
   });
 }
@@ -102,6 +107,32 @@ function findAgents(sessionFile: string): Agent[] {
 
 const findAgent = (sessionFile: string) => findAgents(sessionFile).find((agent) => !agent.archived);
 
+/**
+ * Which of Paseo's messages is which of pi's, or nothing when the two conversations differ. A message from the
+ * phone has another id there. One that begins with "/" may be a plugin's command, which pi keeps no message of,
+ * or a template or skill, which pi has put other words in the place of.
+ */
+function pairUp(rows: { messageId?: string; text: string }[], users: { id: string; text: string }[]): Map<string, string> | undefined {
+  const ids = new Set(users.map((user) => user.id));
+  const pairs = new Map<string, string>();
+  const failed = new Set<string>();
+  const from = (row: number, user: number): boolean => {
+    if (row < 0) return user < 0;
+    if (failed.has(`${row} ${user}`)) return false;
+    const { messageId = "", text } = rows[row]!;
+    const command = text.startsWith("/") && !ids.has(messageId);
+    const one = users[user];
+    if (one && (messageId === one.id || command || (!ids.has(messageId) && text === one.text)) && from(row - 1, user - 1)) {
+      pairs.set(one.id, messageId);
+      return true;
+    }
+    if (command && from(row - 1, user)) return true;
+    failed.add(`${row} ${user}`);
+    return false;
+  };
+  return from(rows.length - 1, users.length - 1) ? pairs : undefined;
+}
+
 /** Whether a daemon runs here. Asking the paseo command costs a second of CPU, this costs nothing. */
 function daemonRuns(): boolean {
   try {
@@ -111,12 +142,13 @@ function daemonRuns(): boolean {
   }
 }
 
-function errorIn(output: string): string {
-  try {
-    return JSON.parse(output).error.message;
-  } catch {
-    return output.trim().split("\n").at(-1) || "找不到 paseo 命令";
+function errorIn({ output, trouble }: { output: string; trouble: string }): string {
+  for (const text of [output, trouble]) {
+    try {
+      return String(JSON.parse(text).error.message).slice(0, 200);
+    } catch {}
   }
+  return (trouble || output).trim().split("\n").at(-1)!.slice(0, 200) || "找不到 paseo 命令";
 }
 
 /** What Paseo reads of an event. pi's own events carry the whole message so far with every token, twice. */
@@ -157,6 +189,8 @@ export default function paseoBridge(pi: ExtensionAPI) {
 
   // The way to Paseo. It goes away when the daemon restarts, and after an hour without use.
   let linking = false; // a paseo command that opens this session is running
+  let cutting = false; // Paseo is dropping what a /tree left behind
+  let title: string | undefined; // the record sync() deleted had it, the next one gets it
   let known = false; // Paseo has had this session open since the terminal opened it
   let stopped = false; // used elsewhere, or archived or deleted in Paseo: leave it alone until /paseo-bridge sync
   let asked = false; // /paseo-bridge sync
@@ -334,7 +368,9 @@ export default function paseoBridge(pi: ExtensionAPI) {
     const [name, payload] = text.split(" ", 2);
     if (name === "/paseo_capture_entries" || name === "/paseo_tree") {
       const { requestId, reason } = JSON.parse(Buffer.from(payload ?? "", "base64url").toString("utf8"));
-      if (name === "/paseo_tree") send(mark(COMMAND_RESULT, { requestId, ok: false, error: "这个对话开在终端里，回退请在终端里用 /tree" }));
+      // cut() asked for it, after the terminal went back.
+      if (name === "/paseo_tree" && cutting) send(mark(COMMAND_RESULT, { requestId, ok: true }));
+      else if (name === "/paseo_tree") send(mark(COMMAND_RESULT, { requestId, ok: false, error: "这个对话开在终端里，回退请在终端里用 /tree" }));
       else captureEntries("command", requestId);
       historyNext = reason === "history";
       reply(command.id, "prompt");
@@ -525,7 +561,8 @@ export default function paseoBridge(pi: ExtensionAPI) {
     if (timer) clearInterval(timer);
     if (socketPath) for (const file of [socketPath, `${socketPath}.history`]) fs.rmSync(file, { force: true });
     client = server = socketPath = timer = ctx = held = missed = starting = null;
-    running = linking = known = stopped = asked = false;
+    title = undefined;
+    cutting = running = linking = known = stopped = asked = false;
     questions.clear();
   }
 
@@ -558,10 +595,12 @@ export default function paseoBridge(pi: ExtensionAPI) {
         : await paseo(["import", "--provider", "pi", file, "--cwd", ctx!.cwd, "--json"]);
     }
     if (server !== here) return;
-    const { code, output } = result ?? { code: 0, output: "" };
     linking = false;
     release();
     if (client) {
+      const id = findAgent(file)?.id;
+      if (title && id) background(paseo(["agent", "update", id, "--name", title, "--json"]));
+      title = undefined;
       if (agent && !known) background(checkHistory(agent.id));
       known = true;
       failures = 0;
@@ -569,7 +608,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
       return;
     }
     retryAt = Date.now() + Math.min(300_000, 5000 * 2 ** failures++);
-    if (!complained) tell(`没连上 Paseo，会自动再试：${code === 0 ? "它没有用这个插件的启动脚本，退出 pi 再打开试试" : errorIn(output).slice(0, 200)}`, "warning");
+    if (!complained) tell(`没连上 Paseo，会自动再试：${!result || result.code === 0 ? "它没有用这个插件的启动脚本，退出 pi 再打开试试" : errorIn(result)}`, "warning");
     complained = true;
   }
 
@@ -586,16 +625,56 @@ export default function paseoBridge(pi: ExtensionAPI) {
     warn("手机上缺了这个对话的几句，输入 /paseo-bridge sync 补全");
   }
 
+  /** After a /tree in the terminal: Paseo drops the same messages. */
+  async function cut(oldLeaf: string | null): Promise<void> {
+    const session = ctx!.sessionManager;
+    const agent = findAgent(session.getSessionFile() ?? "");
+    const here = server;
+    if (!here || !agent) return;
+    const before = oldLeaf ? session.getBranch(oldLeaf) : [];
+    const after = session.getBranch();
+    const without = (entries: any[], others: any[]) => entries.filter((entry) => entry.type === "message" && !others.some((other) => other.id === entry.id));
+    const [gone, back] = [without(before, after), without(after, before)];
+    if (!gone.length && !back.length) return;
+    const behind = () => warn("手机上没有跟着退回，输入 /paseo-bridge sync 让它跟上");
+    // Paseo can only drop the end, from a user message on.
+    if (back.length || gone[0].message.role !== "user" || !client || held || running || cutting) return behind();
+    // Paseo must not hear of a new answer meanwhile: it would stop it for this.
+    startMissing();
+    held = missed;
+    cutting = true;
+    let done = false;
+    try {
+      const { code, output } = await paseo(["logs", agent.id, "--json"]);
+      if (code !== 0) return;
+      const users = before.filter((entry) => entry.type === "message" && entry.message.role === "user").map(userEntry);
+      const rows = JSON.parse(output).items.filter((item: any) => item.type === "user_message");
+      const target = pairUp(rows, users)?.get(gone[0].id);
+      // Without `held` the phone has begun something in the meantime.
+      if (!target || !held || server !== here) return;
+      done = (await run("node", [path.join(HERE, "rewind.mjs"), agent.id, target])).code === 0;
+    } finally {
+      if (server === here) {
+        cutting = false;
+        release();
+        if (!done) behind();
+      }
+    }
+  }
+
   /** Puts the whole session on the phone, whatever is there now. Paseo never fills gaps, so it starts over. */
   async function sync(): Promise<void> {
     if (!installed()) return tell("还没装好，先运行 /paseo-bridge install", "warning");
+    if (!enabled(ctx!)) return tell("这个对话没有开在终端里，手机上看到的就是完整的。");
     if (!daemonRuns()) return tell("Paseo 没开，先运行 paseo daemon start", "warning");
     if (running || !ctx!.isIdle()) return tell("模型还在忙，等它停下再运行一次。", "warning");
     await open();
     const file = ctx!.sessionManager.getSessionFile();
     const here = server;
     if (!here || !file) return; // open() has said why
-    while (linking) await sleep(100);
+    const cwd = ctx!.cwd;
+    while (linking || cutting) await sleep(100);
+    if (server !== here) return;
     asked = true;
     if (!fs.existsSync(file)) return tell("模型回第一句话以后，这个对话就会出现在手机上。");
     const old = findAgents(file);
@@ -603,21 +682,21 @@ export default function paseoBridge(pi: ExtensionAPI) {
     linking = true; // the timer keeps out
     tell("正在同步…");
     for (const { id } of old) {
-      const { code, output } = await paseo(["delete", id, "--json"]);
-      if (server !== here) return;
-      if (code === 0) continue;
+      const result = await paseo(["delete", id, "--json"]);
+      if (result.code === 0) continue;
+      if (server !== here) break;
       linking = false;
-      return tell(`没同步成：${errorIn(output).slice(0, 200)}`, "error");
+      return tell(`没同步成：${errorIn(result)}`, "error");
     }
+    // The terminal has gone on to another session: this one must not stay deleted.
+    if (server !== here) return void (await paseo(["import", "--provider", "pi", file, "--cwd", cwd, "--json"]));
     for (let i = 0; i < 50 && client; i++) await sleep(100);
     ctx!.ui.setWidget("paseo-bridge", undefined);
     linking = stopped = known = complained = false;
     retryAt = failures = 0;
+    title = old.find((agent) => !agent.archived)?.title ?? old[0]?.title;
     await link();
     if (server !== here || !client) return; // link() has said why, and tries again
-    const title = old.find((agent) => !agent.archived)?.title ?? old[0]?.title;
-    const id = findAgent(file)?.id;
-    if (title && id) await paseo(["agent", "update", id, "--name", title, "--json"]);
     tell("同步好了，手机上是完整的对话。手机上原来开着的那一页要退出来重新点进去。");
   }
 
@@ -702,6 +781,13 @@ export default function paseoBridge(pi: ExtensionAPI) {
     compacting = false;
     emit({ type: "compaction_end" });
   });
+  pi.on("session_tree", async (event) => {
+    if (!server) return;
+    // pi writes down where it went back to only with the next message. Until then the file still ends with what
+    // was left, and Paseo, or a pi that opens it, would go on from there. Paseo's own rewind does the same.
+    if (!event.summaryEntry) pi.appendEntry("paseo_rewind", {});
+    background(cut(event.oldLeafId));
+  });
   pi.on("thinking_level_select", async (event) => emit({ type: "thinking_level_changed", level: event.level }));
 
   // --- ask_user_question: the terminal and the phone show it together, the first answer counts ------------
@@ -770,14 +856,16 @@ export default function paseoBridge(pi: ExtensionAPI) {
 
   function status(): string {
     if (!installed()) return "还没装到 Paseo";
-    const here = client ? "手机能看到，也能发消息" : !server || stopped ? "没有连到手机" : daemonRuns() ? "在等 Paseo 连过来" : "Paseo 没开，开了会自动连上";
+    if (!enabled(ctx!)) return "这个对话没有开在终端里";
+    const off = !auto() && !asked && !findAgent(ctx!.sessionManager.getSessionFile() ?? "");
+    const here = client ? "手机能看到，也能发消息" : !server || stopped || off ? "没有连到手机" : daemonRuns() ? "在等 Paseo 连过来" : "Paseo 没开，开了会自动连上";
     return `这个对话：${here}`;
   }
 
   async function choose(): Promise<string> {
     const actions: Record<string, string> = installed()
       ? {
-          "同步：把这个对话完整地放到手机上": "sync",
+          ...(enabled(ctx!) ? { "同步：把这个对话完整地放到手机上": "sync" } : {}),
           [auto() ? "新对话不再自动出现在手机上（现在：会）" : "新对话自动出现在手机上（现在：不会）"]: auto() ? "auto off" : "auto on",
           "卸载：还原 Paseo 的设置": "uninstall",
         }

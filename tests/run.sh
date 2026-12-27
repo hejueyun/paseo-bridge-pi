@@ -23,10 +23,11 @@ read -r P L < <(python3 -c 'import socket; s=[socket.create_server(("127.0.0.1",
 export PASEO_HOME=$W/paseo PI_CODING_AGENT_DIR=$W/agent PI_PASEO_BRIDGE_DIR=$W/bridge PI_PASEO_BRIDGE_DEBUG=1 PI_OFFLINE=1 LOG=$W/llm.log LLM_PORT=$L W
 export PI_REAL_BIN=$W/real-pi   # what the shim starts when no terminal has the session
 unset PASEO_AGENT_ID PASEO_WORKSPACE_ID PASEO_HOST PASEO_LISTEN PASEO_PASSWORD
-mkdir -p "$W"/{agent/prompts,paseo,a,b,c,d,broken}; touch "$W/real.log" "$LOG"
+mkdir -p "$W"/{agent/prompts,paseo,a,b,c,d,broken,slow}; touch "$W/real.log" "$LOG"
 printf '#!/bin/sh\necho "$@" >> "%s/real.log"\nexec pi "$@"\n' "$W" > "$W/real-pi"
 printf '#!/bin/sh\nsleep 3\necho broken\nexit 1\n' > "$W/broken/paseo"
-chmod +x "$W/real-pi" "$W/broken/paseo"
+printf '#!/bin/sh\nsleep 2\necho "Warning: 有点慢" >&2\nexec %s "$@"\n' "$(command -v paseo)" > "$W/slow/paseo"
+chmod +x "$W/real-pi" "$W/broken/paseo" "$W/slow/paseo"
 tm() { tmux -L "pbt$$" "$@"; }
 trap 'tm kill-server 2>/dev/null; paseo daemon stop --home "$W/paseo" >/dev/null 2>&1; kill $LLM 2>/dev/null; [ -n "${KEEP:-}" ] && echo "$W" || rm -rf "$W"' EXIT
 node "$REPO/tests/llm.mjs" & LLM=$!
@@ -125,7 +126,7 @@ new() { term "$1" "" "$1" "${3:-}"; type_ "$1" "$2"; until_ "[ -n \"\$(agent $1)
   python3 - "$W/bridge" <<'PY'
 import glob, socket, sys
 for at in glob.glob(sys.argv[1] + "/*.sock"):
-    s = socket.socket(socket.AF_UNIX); s.connect(at); s.sendall(b"garbage\nnull\n5\n"); s.close()
+    s = socket.socket(socket.AF_UNIX); s.connect(at); s.sendall(b'{"type":"paseo_bridge","event":"hello"}\ngarbage\nnull\n5\n'); s.close()
 PY
   sleep 1; type_ d "alive"; type_ a "alive too"; ok "收到坏数据，pi 不崩" "heard 'user: alive\"' && heard 'alive too'"
   A=$(new c "one"); type_ c "SLOW16 z"; heard "SLOW16 z"; sleep 1; python3 - "$W/bridge" > "$W/script" <<'PY'
@@ -164,18 +165,27 @@ back_to() {   # /tree in terminal $1, two entries up; $2: summary
 }
 
 回退() {
-  A=$(new a "one"); type_ a "two"; shows "$A" "ECHO two"; back_to a; type_ a "branch"; ok "/tree 退回以后照常同步，手机上退掉的还在" "shows $A 'ECHO branch' && [ \$(times $A 'ECHO two') = 1 ]"
+  A=$(new a "one"); type_ a "two"; shows "$A" "ECHO two"; back_to a; type_ a "branch"; ok "/tree 退回，手机跟着退，马上说的话也不丢" "shows $A 'ECHO branch' && [ \$(times $A two) = 0 ] && [ \$(times $A 'ECHO one') = 1 ] && [ \$(times $A 'ECHO branch') = 1 ]"
+  phone "$A" "from phone"; back_to a; ok "手机发的话也能退掉" "until_ '[ \$(times $A \"from phone\") = 0 ]' 20 && [ \$(times $A 'ECHO branch') = 1 ] && ! scr a | grep -q 没有跟着"; sleep 1
+  type_ a "three"; shows "$A" "ECHO three"; phone "$A" "/paseo-bridge auto on"; back_to a; ok "手机发过插件命令，也能跟着退" "until_ '[ \$(times $A three) = 0 ]' 20 && [ \$(times $A 'ECHO branch') = 1 ] && ! scr a | grep -q 没有跟着"
+  type_ a "/paseo-bridge sync"; until_ "scr a | grep -q 同步好了"; A=$(agent a); ok "退回后直接 sync，退掉的不会回来" "shows $A 'ECHO branch' && [ \$(times $A three) = 0 ]"
   stopped; type_ a "gap 2"; heard "gap 2"; daemon; ok "退回过的对话，断线时说的也补上" "shows $A 'ECHO gap 2' && [ \$(times $A 'ECHO gap 2') = 1 ]"
   if [ -z "$MINE" ]; then
     back_to a summary; phone "$A" "in between"; ok "/tree 写总结时手机发的消息不丢" "heard 'in between' && shows $A 'ECHO in between' && until_ '[ \$(state $A) = idle ]' 20"
   fi
-  tm kill-session -t =a; stopped; sleep 1; term a "-c"; type_ a "unseen"; heard "unseen"; sleep 1; tm kill-session -t =a; sleep 1; daemon; term a "-c"
+  stopped; back_to a; ok "Paseo 没开时退回，会提醒手机没跟上" "until_ 'scr a | grep -q 没有跟着退回' 20"
+  type_ a "unseen"; heard "unseen"; sleep 1; tm kill-session -t =a; sleep 1; daemon; term a "-c"
   ok "补不上的时候会提醒" "until_ 'scr a | grep -q 手机上缺了' 40"
   paseo agent update "$A" --name "my title" >/dev/null; type_ a "/paseo-bridge sync"; until_ "scr a | grep -q 同步好了"; B=$(agent a)
   ok "/paseo-bridge sync 一步补全，名字不变，提醒消失" "[ -n '$B' ] && [ '$B' != '$A' ] && shows $B 'ECHO unseen' && [ \$(times $B 'ECHO unseen') = 1 ] && paseo ls --json | grep -q 'my title' && ! scr a | grep -q 手机上缺了"
-  ok "sync 以后，/tree 退掉的不在手机上了" "[ \$(times $B 'ECHO two') = 0 ]"
   type_ a "after sync"; phone "$B" "phone after sync"; ok "sync 以后两边照常" "shows $B 'ECHO after sync' && shows $B 'ECHO phone after sync' && [ \$(times $B 'ECHO after sync') = 1 ] && [ \$(real) = 0 ]"
   paseo agent archive "$B" --force >/dev/null 2>&1; sleep 5; type_ a "archived"; heard archived; sleep 1; type_ a "/paseo-bridge sync"; ok "归档了的，sync 也能放回手机" "until_ '[ -n \"\$(agent a)\" ]' && shows \$(agent a) 'ECHO archived'"
+  term b "" b "PATH=$W/slow:\$PATH "; type_ b "one"; heard "user: one"; until_ '[ -n "$(agent b)" ]'; sleep 3; type_ b "two"; B=$(agent b); shows "$B" "ECHO two"; back_to b; type_ b "typed at once"
+  ok "paseo 又慢又有警告时，也跟着退，不丢话" "shows $B 'ECHO typed at once' && [ \$(times $B 'ECHO two') = 0 ]"
+  F=$(session "$B"); type_ b "/paseo-bridge sync"; sleep 1; type_ b "/new"; ok "sync 时换了对话，原来那个还会回到手机上" "sleep 9; grep -lq '$F' $W/paseo/agents/*/*.json"
+  paseo run --provider pi --cwd "$W/d" "only phone" >/dev/null 2>&1; D=$(agent d); phone "$D" "two"; F=$(session "$D"); term d "--session $F"; until_ "scr d | grep -q 'ECHO two'"; sleep 3; back_to d; until_ "[ \$(times $D two) = 0 ]"; tm kill-session -t =d; sleep 1; phone "$D" "goes on"
+  ok "退回后关掉终端，手机接着的是退回后的对话" "grep -q '\"said\":\"only phone > goes on\"' $LOG && shows $D 'ECHO goes on'"
+  N=$(ls "$W"/bridge/*.sock | wc -l); phone "$D" "/paseo-bridge sync"; sleep 5; ok "没开终端时从手机 sync，不占住对话" "[ \$(ls $W/bridge/*.sock | wc -l) = $N ] && [ \$(agent d) = $D ]"
   type_ a "SLOW16 busy"; heard "SLOW16 busy"; C=$(agent a); type_ a "/paseo-bridge sync"; ok "模型在回答时 sync 不打断" "until_ 'scr a | grep -q 模型还在忙' && shows $C w15 && [ \"\$(agent a)\" = $C ]"
 }
 
