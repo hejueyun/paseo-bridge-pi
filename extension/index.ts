@@ -768,11 +768,30 @@ export default function paseoBridge(pi: ExtensionAPI) {
     return "";
   }
 
+  function status(): string {
+    if (!installed()) return "还没装到 Paseo";
+    const here = client ? "手机能看到，也能发消息" : !server || stopped ? "没有连到手机" : daemonRuns() ? "在等 Paseo 连过来" : "Paseo 没开，开了会自动连上";
+    return `这个对话：${here}`;
+  }
+
+  async function choose(): Promise<string> {
+    const actions: Record<string, string> = installed()
+      ? {
+          "同步：把这个对话完整地放到手机上": "sync",
+          [auto() ? "新对话不再自动出现在手机上（现在：会）" : "新对话自动出现在手机上（现在：不会）"]: auto() ? "auto off" : "auto on",
+          "卸载：还原 Paseo 的设置": "uninstall",
+        }
+      : { "安装：让 Paseo 用这个插件": "install" };
+    return actions[(await ctx!.ui.select(status(), Object.keys(actions))) ?? ""] ?? "";
+  }
+
   pi.registerCommand("paseo-bridge", {
-    description: "终端里的对话同步到 Paseo：install | uninstall | auto on|off | sync | status",
+    description: "终端里的对话同步到 Paseo，直接回车打开选单",
     handler: async (args, context) => {
       ctx = context;
-      const [action = "status", value] = args.trim().split(/\s+/).filter(Boolean);
+      const typed = args.trim() || (await choose());
+      if (!typed) return;
+      const [action, value] = typed.split(/\s+/);
       if (action === "install" || action === "uninstall") {
         const problem = setShim(action === "install");
         if (problem) return tell(problem, "error");
@@ -785,14 +804,8 @@ export default function paseoBridge(pi: ExtensionAPI) {
         tell(value === "on" ? "新对话会自动出现在手机上。" : "新对话不会自动出现在手机上，要用 /paseo-bridge sync。");
       } else if (action === "sync") {
         await sync();
-      } else if (action === "status") {
-        tell([
-          `Paseo 的设置：${installed() ? "已装" : "没装，运行 /paseo-bridge install"}`,
-          `自动出现在手机上：${auto() ? "开" : "关"}`,
-          `这个对话：${client ? "手机能看到，也能发消息" : !server || stopped ? "没有连，要连就用 /paseo-bridge sync" : daemonRuns() ? "在等 Paseo 连过来" : "Paseo 没开，开了会自动连上"}`,
-        ].join("\n"));
       } else {
-        tell("用法：/paseo-bridge install | uninstall | auto on|off | sync | status", "warning");
+        tell("用法：/paseo-bridge，或者直接写 install、uninstall、auto on、auto off、sync", "warning");
       }
     },
   });

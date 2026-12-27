@@ -82,7 +82,7 @@ alarms() { grep -c '"reason":"error"\|turn_failed' "$W/paseo/daemon.log"; }   # 
 new() { term "$1" "" "$1" "${3:-}"; type_ "$1" "$2"; until_ "[ -n \"\$(agent $1)\" ]"; agent "$1"; }
 
 终端开始() {
-  term a ""; type_ a "/paseo-bridge install"; ok "装上，不用重启 Paseo" "until_ 'scr a | grep -q 装好了'"
+  term a ""; type_ a "/paseo-bridge"; until_ "scr a | grep -q 安装："; [ -n "${KEEP:-}" ] && scr a > "$W/menu1"; tm send-keys -t =a: Enter; ok "从选单装上，不用重启 Paseo" "until_ 'scr a | grep -q 装好了'"
   type_ a "from terminal"; until_ '[ -n "$(agent a)" ]'; A=$(agent a); ok "出现在 Paseo" '[ -n "$A" ]'; sleep 1
   phone "$A" "from phone"; ok "手机的消息进终端" "scr a | grep -q 'ECHO from phone'"
   type_ a "typed again"; ok "终端的消息到手机" "shows $A 'ECHO typed again'"
@@ -99,6 +99,7 @@ new() { term "$1" "" "$1" "${3:-}"; type_ "$1" "$2"; until_ "[ -n \"\$(agent $1)
   ok "思考强度不跳回去" "[ \$(grep -o '\"thinkingLevel\":\"[a-z]*\"' '$(session "$A")' | tail -1 | cut -d: -f2) = '\"low\"' ]"
   term a "-c"; type_ a "back again"; ok "终端再打开，接在后面" "shows $A 'ECHO back again'"
   ok "对话没有分叉" "[ \$(forks $A) = 0 ]"
+  type_ a "/paseo-bridge"; ok "选单显示连接状态" "until_ 'scr a | grep -q 手机能看到'"; [ -n "${KEEP:-}" ] && scr a > "$W/menu2"; tm send-keys -t =a: Escape; sleep .5
   type_ a "/paseo-bridge uninstall"; ok "能还原设置" "until_ '! grep -q shim $W/paseo/config.json'"
 }
 
@@ -163,7 +164,7 @@ back_to() {   # /tree in terminal $1, two entries up; $2: summary
 }
 
 回退() {
-  A=$(new a "one"); type_ a "two"; shows "$A" "ECHO two"; back_to a; type_ a "branch"; ok "/tree 退回以后照常同步" "shows $A 'ECHO branch'"
+  A=$(new a "one"); type_ a "two"; shows "$A" "ECHO two"; back_to a; type_ a "branch"; ok "/tree 退回以后照常同步，手机上退掉的还在" "shows $A 'ECHO branch' && [ \$(times $A 'ECHO two') = 1 ]"
   stopped; type_ a "gap 2"; heard "gap 2"; daemon; ok "退回过的对话，断线时说的也补上" "shows $A 'ECHO gap 2' && [ \$(times $A 'ECHO gap 2') = 1 ]"
   if [ -z "$MINE" ]; then
     back_to a summary; phone "$A" "in between"; ok "/tree 写总结时手机发的消息不丢" "heard 'in between' && shows $A 'ECHO in between' && until_ '[ \$(state $A) = idle ]' 20"
@@ -172,6 +173,7 @@ back_to() {   # /tree in terminal $1, two entries up; $2: summary
   ok "补不上的时候会提醒" "until_ 'scr a | grep -q 手机上缺了' 40"
   paseo agent update "$A" --name "my title" >/dev/null; type_ a "/paseo-bridge sync"; until_ "scr a | grep -q 同步好了"; B=$(agent a)
   ok "/paseo-bridge sync 一步补全，名字不变，提醒消失" "[ -n '$B' ] && [ '$B' != '$A' ] && shows $B 'ECHO unseen' && [ \$(times $B 'ECHO unseen') = 1 ] && paseo ls --json | grep -q 'my title' && ! scr a | grep -q 手机上缺了"
+  ok "sync 以后，/tree 退掉的不在手机上了" "[ \$(times $B 'ECHO two') = 0 ]"
   type_ a "after sync"; phone "$B" "phone after sync"; ok "sync 以后两边照常" "shows $B 'ECHO after sync' && shows $B 'ECHO phone after sync' && [ \$(times $B 'ECHO after sync') = 1 ] && [ \$(real) = 0 ]"
   paseo agent archive "$B" --force >/dev/null 2>&1; sleep 5; type_ a "archived"; heard archived; sleep 1; type_ a "/paseo-bridge sync"; ok "归档了的，sync 也能放回手机" "until_ '[ -n \"\$(agent a)\" ]' && shows \$(agent a) 'ECHO archived'"
   type_ a "SLOW16 busy"; heard "SLOW16 busy"; C=$(agent a); type_ a "/paseo-bridge sync"; ok "模型在回答时 sync 不打断" "until_ 'scr a | grep -q 模型还在忙' && shows $C w15 && [ \"\$(agent a)\" = $C ]"
