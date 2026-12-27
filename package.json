@@ -1,13 +1,16 @@
 {
   "name": "paseo-bridge-pi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Surface terminal-started pi TUI sessions in Paseo, live and steerable.",
   "type": "module",
   "license": "MIT",
   "author": "Caelan <git@caesay.com>",
+  "contributors": [
+    "hejueyun"
+  ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/caesay/paseo-bridge-pi"
+    "url": "https://github.com/hejueyun/paseo-bridge-pi"
   },
   "keywords": [
     "pi-package"
@@ -20,14 +23,9 @@
   "files": [
     "shim",
     "extension",
-    "scripts",
     "README.md"
   ],
   "scripts": {
-    "dev-install": "node scripts/install.js",
-    "dev-uninstall": "node scripts/uninstall.js"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^0.81.1"
+    "test": "tests/run.sh"
   }
 }

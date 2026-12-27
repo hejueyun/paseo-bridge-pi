@@ -1,144 +1,82 @@
 # paseo-bridge-pi
 
-Start `pi` in a terminal and have that live session automatically appear in
-[Paseo](https://paseo.sh) — readable and steerable from your phone — while the
-TUI stays fully usable at your desk. No changes to Paseo required.
+*A fork of [caesay/paseo-bridge-pi](https://github.com/caesay/paseo-bridge-pi), rewritten for Paseo 0.22. It shows pi sessions from your terminal in Paseo, live on both sides. Messages and docs are in Chinese.*
 
-## Install
+在终端里开着的 pi 对话，会同时出现在手机的 [Paseo](https://github.com/getpaseo/paseo) 里，两边都能看、都能发消息、都能回答提问。终端关掉以后，手机直接接着聊；手机上开始的对话，也能在终端里用 `pi -r` 接过来。
 
-1. Install the pi extension:
+思路来自 Caelan 的原版：Paseo 要启动 pi 时，先看这个对话是不是已经开在终端里，是就连过去，不另开一个。原版停在 2026 年 7 月，和现在的 Paseo 对不上了，所以这里重写了一遍。和原版比：
 
-   ```
-   pi install git:github.com/caesay/paseo-bridge-pi
-   ```
+- 能用在 Paseo 0.22 上，Paseo 设了密码也行
+- 模型的提问（[ask-user-question](https://www.npmjs.com/package/@juicesharp/rpiv-ask-user-question)）两边一起弹出来，谁先答算谁的
+- Paseo 重启或断线后自己接回来，中间说的话会补上；补不上时会提醒，`/paseo-bridge sync` 一步补全
+- 不再另外调用模型给对话起标题
+- 有一套自动测试
 
-2. Inside pi, set up the Paseo side (points Paseo's pi provider at the bridge
-   shim):
+2026-12 在 WSL2 Ubuntu 24.04、Node.js 24.24 上，用 pi 1.12.0 和 Paseo 0.22.3 测过。
 
-   ```
-   /paseo-bridge install
-   ```
+## 安装
 
-3. Restart the Paseo daemon (`paseo restart`, or restart the desktop app).
+先装好 pi 和 Paseo，然后：
 
-That's it. Every new terminal pi session now shows up in Paseo automatically
-(auto-connect is on by default). Make sure the `paseo` CLI is reachable:
-either on `PATH`, or set `PASEO_CLI` to its full path (the desktop app
-bundles it at `.../Paseo/resources/bin/paseo.cmd` on Windows).
-
-## Slash commands
-
-| Command | Effect |
-|---|---|
-| `/paseo-bridge install` | Register the shim as Paseo's pi provider command (`~/.paseo/config.json`). |
-| `/paseo-bridge uninstall` | Remove the shim registration (only if it points at this package). |
-| `/paseo-bridge auto on\|off` | Whether new TUI sessions connect to Paseo automatically (default: on). |
-| `/paseo-bridge connect` | Connect the current session to Paseo now. |
-| `/paseo-bridge disconnect` | Stop bridging the current session. |
-| `/paseo-bridge status` | Show shim / auto-connect / session state. |
-
-## What you get
-
-- Terminal sessions appear in Paseo within seconds, with live streaming
-  tokens; prompts sent from the app run in the TUI (which stays usable).
-- Model and effort changes sync both ways.
-- After your first message, a session title is generated with the current
-  model and applied to the Paseo agent, the workspace (prefixed `[TUI]`), and
-  pi's session list.
-- Closing the TUI mid-conversation leaves a helpful error in Paseo with the
-  exact `pi --session <id>` command to resume, and Paseo's Fork keeps working.
-- Reopening a session in a terminal reattaches the existing Paseo agent
-  instead of creating a duplicate.
-
-## How it works
-
-Two components:
-
-1. **Extension** (`extension/index.ts`) — loaded by every terminal pi. On
-   session start it opens a named pipe (Windows) / unix socket keyed on the
-   session file path, speaks pi's RPC JSONL dialect over it, and registers the
-   session with the Paseo daemon via `paseo import`. It also keeps Paseo's
-   view in sync (model/effort/titles) over the daemon's WS API.
-2. **Shim** (`shim/pi-paseo-shim.js`) — configured as Paseo's pi provider
-   command. When Paseo resumes a session, the shim checks whether that session
-   has a live TUI (bridge pipe present). If yes, it pumps bytes between
-   Paseo's stdio and the pipe. If no, it spawns the real `pi` with unchanged
-   arguments, so Paseo-native sessions behave exactly as before. If the TUI
-   dies while attached, the shim stays alive and answers further requests
-   with a resume hint instead of a bare error.
-
-The TUI process remains the **only writer** of the session `.jsonl` file.
-
-```
-TERMINAL                                    PASEO DAEMON
-────────                                    ────────────
-pi (TUI)                                    paseo import --provider pi <session-file>
- └─ paseo-bridge-pi (extension)                      │
-     ├─ pipe: \\.\pipe\pi-paseo-bridge-<hash>        ▼
-     │        (or $XDG_RUNTIME_DIR/pi-paseo/*.sock)  spawns provider command
-     ├─ speaks pi RPC JSONL over it                  │
-     └─ runs `paseo import` on session_start    pi-paseo-shim
-                                                     ├─ session file from argv --session
-         ◄───────── pipe/socket ───────────────────  ├─ pipe alive? bridge stdio<->pipe
-                                                     └─ no pipe?   spawn real pi
+```bash
+pi install git:github.com/hejueyun/paseo-bridge-pi
 ```
 
-## Uninstall
+打开 pi，输入 `/paseo-bridge install`，退出 pi 再打开就行。Paseo 不用重启。`install` 做的事是在 `~/.paseo/config.json` 里把启动 pi 的命令换成这里的脚本。
 
-Inside pi:
+## 使用
 
+新对话要先说一句话才会出现在手机上，最晚等模型回完第一句。旧对话要在终端里用 `pi -r` 打开一次才会出现。
+
+Paseo 重启，或者对话闲置一小时被它断开，几秒后会自己接回来，中间在终端里说的话也会补上。在手机上归档或者删掉的对话不会自己冒回来，要它回来就在终端里用 `/paseo-bridge sync`。
+
+模型还在回答时从手机发消息，App 默认是插话：不打断，模型做完手上这一步就会看到。在 App 的设置里可以改成打断或者排队。电脑上的 `paseo send` 命令不一样，默认是打断。
+
+| 命令（在 pi 里） | 作用 |
+| --- | --- |
+| `/paseo-bridge status` | 看现在连上没有 |
+| `/paseo-bridge auto off` | 新对话不自动出现在手机上，`auto on` 改回来。手机上已经有的照常同步 |
+| `/paseo-bridge sync` | 把当前这个对话完整地放到手机上：缺了几句、归档或删掉了、关了自动同步，都用它 |
+| `/paseo-bridge uninstall` | 还原 Paseo 的设置 |
+
+输入框上面出现 ⚠ 时照它说的做。一种是这个对话正在别处用着，不先退出就会分成两支。另一种是手机上缺了最近几句：Paseo 没开的时候在终端里聊过、又退出了 pi，而这个对话以前用 `/tree` 退回过，Paseo 就不肯自己补。这时输入 `/paseo-bridge sync`：它把手机上的旧记录删掉，从 pi 的对话文件重新导入，名字不变，pi 的文件不动。手机上原来开着的那一页要退出来重新点进去。
+
+## 做不到的
+
+- 手机上用斜杠命令时，命令自己弹出来的选单（比如 `/review`，写全参数也会再问一次在哪里审查）只在终端里显示，手机上没法选。模型的提问（ask_user_question）两边都有。
+- 对话开在终端里时，不能在手机上回退（rewind），用终端里的 `/tree`。
+- 在终端里换了模型，手机上显示的模型名不会马上变，下次打开才更新。
+- 没装这个插件时，模型答到一半在手机上导入的对话，会一直缺那一轮的后半段：Paseo 只补整轮。在终端里打开它，用 `/paseo-bridge sync` 补全。
+
+## 升级和卸载
+
+`pi update --extensions` 会连它一起更新，更新完重新打开 pi。
+
+卸载要按顺序来，先还原 Paseo 的设置，不然 Paseo 会找不到启动 pi 的脚本。在 pi 里运行 `/paseo-bridge uninstall`，再：
+
+```bash
+pi remove git:github.com/hejueyun/paseo-bridge-pi
 ```
-/paseo-bridge uninstall
-pi remove git:github.com/caesay/paseo-bridge-pi
+
+## 怎么做到的
+
+- `extension/index.ts` 装在终端的 pi 里，在 `~/.pi/paseo-bridge/` 开一个只有本人能连的 socket，用 pi 的 RPC 格式收发消息。它只认下面这个脚本，别的程序连进来会被拒绝，不然会把 Paseo 顶掉、手机上缺内容。想从脚本里发消息或者停止，用 `paseo send 编号 内容` 和 `paseo stop 编号`。
+- `shim/pi-paseo-shim.js` 代替 `pi` 给 Paseo 启动。对话正开在终端里就连 socket，没有就启动真的 pi。所以同一时间只有一个 pi 在写对话文件。
+- `extension/ask.ts` 把提问转给手机，谁先答算谁的。
+
+出问题时用 `PI_PASEO_BRIDGE_DEBUG=1 pi` 打开，日志在 `~/.pi/paseo-bridge/debug.log`。
+
+## 测试
+
+pi 或 Paseo 升级以后可以跑一遍，看还能不能用。它用假模型和单独的文件夹，不占显卡，也不碰正在用的 pi 和 Paseo。需要 tmux、python3，还要装了 ask-user-question 插件：
+
+```bash
+cd ~/.pi/agent/git/github.com/hejueyun/paseo-bridge-pi
+tests/run.sh          # 约两分钟
+tests/run.sh --mine   # 带上你装的全部插件
+tests/run.sh 断线     # 只跑一组
 ```
 
-Then restart the Paseo daemon.
+## 许可
 
-## Development install
-
-Working from a checkout instead of a pi package:
-
-```
-git clone https://github.com/caesay/paseo-bridge-pi
-cd paseo-bridge-pi
-npm install
-npm run dev-install    # registers the checkout's extension path + shim
-```
-
-`npm run dev-uninstall` reverses it. Both registrations reference the
-checkout by absolute path, so re-run it if you move the checkout. This is
-for development only — the supported install is the pi package flow above.
-
-## Environment variables
-
-| Variable | Effect |
-|---|---|
-| `PI_PASEO_BRIDGE=off` | Disable the extension entirely. |
-| `PI_PASEO_BRIDGE_NO_IMPORT=1` | Open the bridge pipe but skip `paseo import` (session won't auto-appear). |
-| `PI_PASEO_BRIDGE_NO_TITLE=1` | Skip LLM title generation after the first user message. |
-| `PI_PASEO_BRIDGE_DEBUG=1` | Log to `~/.pi/paseo-bridge/debug.log`. |
-| `PI_PASEO_BRIDGE_FORCE=1` | Activate even when pi is not in TUI mode (testing only). |
-| `PASEO_CLI` | Path to the paseo CLI used for registration. |
-| `PASEO_HOST` | Forwarded to `paseo import --host`. |
-| `PI_REAL_BIN` | Shim: path to the real pi binary (or its `cli.js`). |
-
-## Known limitations (v1)
-
-- Extension UI dialogs (`ask_user` etc.) render in the TUI only; they are not
-  forwarded to Paseo.
-- Timeline rewind from Paseo is rejected for terminal-attached sessions
-  (use Fork instead).
-- Paseo's MCP tool injection (`pi-mcp-adapter`) does not apply to adopted
-  sessions.
-- Relay / pairing-URL daemon setups (`PASEO_HOST` with a URL) skip the WS
-  state sync; import still works via the CLI.
-- If the TUI exits and Paseo later resumes the session itself, do not start a
-  second TUI on the same session file while that Paseo agent is running — the
-  two processes would both own the session file.
-
-## Verification
-
-- During a remote-driven turn, exactly one process (the TUI) has the session
-  `.jsonl` open for writing.
-- With the shim installed but no terminal session running, launching a pi
-  agent from Paseo behaves exactly as stock.
+MIT，和原版一样。

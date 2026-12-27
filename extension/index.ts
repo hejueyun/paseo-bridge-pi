@@ -1,1004 +1,798 @@
-// pi-paseo-bridge: makes terminal-started pi TUI sessions visible and
-// steerable in Paseo without modifying Paseo.
+// Shows a pi session that runs in a terminal in Paseo, live, and lets Paseo steer it.
 //
-// How it works: this extension runs inside the TUI process, opens a named
-// pipe (Windows) / unix socket keyed on the session file path, and speaks
-// pi's RPC JSONL dialect on it - the same dialect `pi --mode rpc` speaks on
-// stdio. The companion shim (shim/pi-paseo-shim.js), configured as Paseo's
-// pi provider command, connects Paseo's stdio to this pipe when the session
-// has a live TUI, and falls through to the real pi otherwise.
-//
-// It also registers the session with the Paseo daemon (`paseo import`) on
-// session start, which causes Paseo to spawn the shim and attach.
-import * as net from "node:net";
-import * as path from "node:path";
-import * as os from "node:os";
-import * as fs from "node:fs";
-import * as crypto from "node:crypto";
+// This extension runs inside the terminal pi. It listens on a unix socket named after the session file and
+// speaks pi's RPC dialect there. shim/pi-paseo-shim.js is what Paseo starts instead of `pi`: it connects to
+// that socket when the session is open in a terminal, and starts the real pi otherwise. So one process at a
+// time writes the session file.
 import { spawn } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { completeSimple } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { askThroughDialogs, type AskPrompt, type Dialog } from "./ask.ts";
 
-// Markers and command names must match Paseo's pi adapter
-// (@getpaseo/server dist/server/server/agent/providers/pi/agent.js).
-const ENTRY_CAPTURE_MARKER = "PASEO_ENTRY_CAPTURE";
-const COMMAND_RESULT_MARKER = "PASEO_COMMAND_RESULT";
-const CAPTURE_COMMAND = "paseo_capture_entries";
-const TREE_COMMAND = "paseo_tree";
+// Keep both in step with shim/pi-paseo-shim.js.
+const BRIDGE_DIR = process.env.PI_PASEO_BRIDGE_DIR ?? path.join(os.homedir(), ".pi", "paseo-bridge");
+const socketFor = (sessionFile: string) =>
+  path.join(BRIDGE_DIR, `${crypto.createHash("sha256").update(path.resolve(sessionFile)).digest("hex").slice(0, 20)}.sock`);
 
-// Keep in sync with shim/pi-paseo-shim.js (pipePathForSession).
-function pipePathForSession(sessionFile: string): string {
-  let normalized = path.resolve(sessionFile);
-  if (process.platform === "win32") normalized = normalized.toLowerCase();
-  const hash = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 20);
-  if (process.platform === "win32") return `\\\\.\\pipe\\pi-paseo-bridge-${hash}`;
-  const dir = process.env.XDG_RUNTIME_DIR
-    ? path.join(process.env.XDG_RUNTIME_DIR, "pi-paseo")
-    : path.join(os.homedir(), ".pi", "paseo-bridge");
-  return path.join(dir, `${hash}.sock`);
-}
+const PASEO_HOME = process.env.PASEO_HOME ?? path.join(os.homedir(), ".paseo");
+const PASEO_CONFIG = path.join(PASEO_HOME, "config.json");
+const SETTINGS = path.join(BRIDGE_DIR, "settings.json");
+const SHIM = path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), "shim", "pi-paseo-shim.js");
 
-const DEBUG = ["1", "true", "on"].includes((process.env.PI_PASEO_BRIDGE_DEBUG ?? "").toLowerCase());
-const debugLogFile = path.join(os.homedir(), ".pi", "paseo-bridge", "debug.log");
+// Paseo's pi adapter (dist/server/server/agent/providers/pi/agent.js) reads these out of notifications.
+const CAPTURE = "PASEO_ENTRY_CAPTURE";
+const SUBMITTED = "PASEO_SUBMITTED_USER_ENTRY";
+const COMMAND_RESULT = "PASEO_COMMAND_RESULT";
 
-function debugLog(message: string): void {
-  if (!DEBUG) return;
+// What Paseo reads of a running session. agent_settled is not among them: an extension's agent_end carries no
+// willRetry, and Paseo then ends the turn at agent_end.
+const FORWARDED = [
+  "agent_start", "turn_start", "message_start", "message_update", "message_end",
+  "tool_execution_start", "tool_execution_update", "tool_execution_end", "turn_end", "agent_end",
+] as const;
+
+function log(message: string): void {
+  if (!process.env.PI_PASEO_BRIDGE_DEBUG) return;
   try {
-    fs.mkdirSync(path.dirname(debugLogFile), { recursive: true });
-    fs.appendFileSync(debugLogFile, `${new Date().toISOString()} ${message}\n`);
-  } catch {
-    // never let logging break the TUI
-  }
+    fs.appendFileSync(path.join(BRIDGE_DIR, "debug.log"), `${new Date().toISOString()} ${process.pid} ${message}\n`);
+  } catch {}
 }
 
-const bridgeSettingsFile = path.join(os.homedir(), ".pi", "paseo-bridge", "settings.json");
-
-function readBridgeSettings(): Record<string, unknown> {
+function readJson(file: string): any {
   try {
-    const parsed = JSON.parse(fs.readFileSync(bridgeSettingsFile, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : {};
+    return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-function writeBridgeSettings(patch: Record<string, unknown>): void {
-  fs.mkdirSync(path.dirname(bridgeSettingsFile), { recursive: true });
-  fs.writeFileSync(bridgeSettingsFile, `${JSON.stringify({ ...readBridgeSettings(), ...patch }, null, 2)}\n`);
+function writeJson(file: string, value: unknown): void {
+  // Written next to it and renamed: a daemon reading the file never sees half of it.
+  const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
+  fs.writeFileSync(`${file}.new`, `${JSON.stringify(value, null, 2)}\n`, { mode });
+  fs.renameSync(`${file}.new`, file);
 }
 
-function isAutoEnabled(): boolean {
-  return readBridgeSettings().auto !== false;
-}
-
-function bridgeShimPath(): string {
-  // extension/index.ts lives in <package root>/extension/
-  let here: string;
-  try {
-    here = path.dirname(fileURLToPath(import.meta.url));
-  } catch {
-    here = __dirname;
-  }
-  return path.join(path.dirname(here), "shim", "pi-paseo-shim.js");
-}
-
-const paseoConfigFile = path.join(os.homedir(), ".paseo", "config.json");
-
-function isOurShimCommand(command: unknown): boolean {
-  return (
-    Array.isArray(command) &&
-    command.some(
-      (part) => typeof part === "string" && part.replaceAll("\\", "/").toLowerCase().endsWith("/shim/pi-paseo-shim.js"),
-    )
-  );
-}
-
-// Returns a user-facing result message. Throws only on unreadable JSON.
-function installShimIntoPaseoConfig(): { ok: boolean; message: string } {
-  const config = fs.existsSync(paseoConfigFile) ? JSON.parse(fs.readFileSync(paseoConfigFile, "utf8")) : {};
-  config.agents = config.agents ?? {};
-  config.agents.providers = config.agents.providers ?? {};
-  const current = config.agents.providers.pi?.command;
-  if (isOurShimCommand(current)) {
-    return { ok: true, message: "Paseo shim already installed" };
-  }
-  if (current) {
-    return {
-      ok: false,
-      message: `Paseo config already overrides the pi provider command (${JSON.stringify(current)}). Remove agents.providers.pi.command from ~/.paseo/config.json first.`,
-    };
-  }
-  config.agents.providers.pi = {
-    ...(config.agents.providers.pi ?? {}),
-    command: [process.execPath.replaceAll("\\", "/"), bridgeShimPath().replaceAll("\\", "/")],
-  };
-  fs.mkdirSync(path.dirname(paseoConfigFile), { recursive: true });
-  fs.writeFileSync(paseoConfigFile, `${JSON.stringify(config, null, 2)}\n`);
-  return { ok: true, message: "Paseo shim installed. Restart the Paseo daemon to apply: paseo restart" };
-}
-
-function uninstallShimFromPaseoConfig(): { ok: boolean; message: string } {
-  if (!fs.existsSync(paseoConfigFile)) return { ok: true, message: "Paseo shim was not installed" };
-  const config = JSON.parse(fs.readFileSync(paseoConfigFile, "utf8"));
-  const piProvider = config?.agents?.providers?.pi;
-  if (!piProvider || !piProvider.command) {
-    return { ok: true, message: "Paseo shim was not installed" };
-  }
-  if (!isOurShimCommand(piProvider.command)) {
-    return {
-      ok: false,
-      message: `Leaving Paseo config untouched - the pi provider command is not the bridge shim: ${JSON.stringify(piProvider.command)}`,
-    };
-  }
-  delete piProvider.command;
-  if (Object.keys(piProvider).length === 0) delete config.agents.providers.pi;
-  if (Object.keys(config.agents.providers).length === 0) delete config.agents.providers;
-  if (Object.keys(config.agents).length === 0) delete config.agents;
-  fs.writeFileSync(paseoConfigFile, `${JSON.stringify(config, null, 2)}\n`);
-  return { ok: true, message: "Paseo shim removed. Restart the Paseo daemon to apply: paseo restart" };
-}
-
-function decodeCommandPayload(raw: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw.trim(), "base64url").toString("utf8"));
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
-function readTextContent(content: unknown): string {
+function textOf(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content
-    .filter((part) => part && part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("\n\n");
+  return content.filter((part) => part?.type === "text").map((part) => part.text).join("\n\n");
 }
 
-function resolvePaseoCli(): string | null {
-  const override = process.env.PASEO_CLI;
-  if (override && fs.existsSync(override)) return override;
-  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
-  const names = process.platform === "win32" ? ["paseo.cmd", "paseo.bat", "paseo.exe", "paseo"] : ["paseo"];
-  for (const dir of pathDirs) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      try {
-        if (fs.statSync(candidate).isFile()) return candidate;
-      } catch {
-        // keep scanning
+const userEntry = (entry: any) => ({ id: entry.id, parentId: entry.parentId ?? null, text: textOf(entry.message.content) });
+
+function paseo(args: string[]): Promise<{ code: number | null; output: string }> {
+  return new Promise((resolve) => {
+    const child = spawn("paseo", args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    child.on("error", (error) => resolve({ code: null, output: String(error) }));
+    child.on("close", (code) => {
+      log(`paseo ${args.join(" ")} -> ${code}: ${output.trim().slice(0, 300)}`);
+      resolve({ code, output });
+    });
+  });
+}
+
+type Agent = { id: string; title?: string; running: boolean; archived: boolean };
+
+/** What Paseo has of this session file, whether it began on the phone or here. */
+function findAgents(sessionFile: string): Agent[] {
+  const root = path.join(PASEO_HOME, "agents");
+  const found: Agent[] = [];
+  try {
+    for (const dir of fs.readdirSync(root)) {
+      for (const name of fs.readdirSync(path.join(root, dir))) {
+        if (!name.endsWith(".json")) continue;
+        const agent = readJson(path.join(root, dir, name));
+        if (agent?.provider === "pi" && agent.persistence?.nativeHandle === sessionFile) {
+          found.push({ id: agent.id, title: agent.title, running: agent.lastStatus === "running", archived: Boolean(agent.archivedAt) });
+        }
       }
     }
-  }
-  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
-    const desktop = path.join(process.env.LOCALAPPDATA, "Programs", "Paseo", "resources", "bin", "paseo.cmd");
-    if (fs.existsSync(desktop)) return desktop;
-  }
-  return null;
+  } catch {}
+  return found;
 }
 
-function runPaseoCli(cli: string, args: string[], onDone: (code: number | null, output: string) => void): void {
-  let child;
-  if (process.platform === "win32" && !cli.endsWith(".exe")) {
-    // Node refuses to spawn .cmd files without a shell; go through cmd.exe
-    // with /s so the outer quotes survive.
-    const quoted = [cli, ...args].map((a) => `"${a.replaceAll('"', '""')}"`).join(" ");
-    child = spawn("cmd.exe", ["/d", "/s", "/c", `"${quoted}"`], {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      windowsVerbatimArguments: true,
-    });
-  } else {
-    child = spawn(cli, args, { stdio: ["ignore", "pipe", "pipe"] });
+const findAgent = (sessionFile: string) => findAgents(sessionFile).find((agent) => !agent.archived);
+
+/** Whether a daemon runs here. Asking the paseo command costs a second of CPU, this costs nothing. */
+function daemonRuns(): boolean {
+  try {
+    return process.kill(readJson(path.join(PASEO_HOME, "paseo.pid")).pid, 0);
+  } catch {
+    return false;
   }
-  let output = "";
-  child.stdout?.on("data", (chunk) => (output += chunk.toString()));
-  child.stderr?.on("data", (chunk) => (output += chunk.toString()));
-  const timer = setTimeout(() => child.kill(), 20000);
-  child.on("error", (err) => {
-    clearTimeout(timer);
-    onDone(null, String(err));
-  });
-  child.on("exit", (code) => {
-    clearTimeout(timer);
-    onDone(code, output);
+}
+
+function errorIn(output: string): string {
+  try {
+    return JSON.parse(output).error.message;
+  } catch {
+    return output.trim().split("\n").at(-1) || "找不到 paseo 命令";
+  }
+}
+
+/** What Paseo reads of an event. pi's own events carry the whole message so far with every token, twice. */
+function slim(event: any): any {
+  if (event.type === "turn_end") return { type: "turn_end" };
+  if (event.type === "agent_end") {
+    const last = event.messages.findLast((one: any) => one.role === "assistant");
+    // Stopped by hand. With an error text Paseo calls it a failure and alerts the phone.
+    if (last?.stopReason === "aborted") return { type: "agent_end", messages: [{ ...last, errorMessage: undefined }] };
+    return { type: "agent_end", messages: last ? [last] : [] };
+  }
+  if (event.type !== "message_update") return event;
+  const { partial: _partial, message: _message, error: _error, ...update } = event.assistantMessageEvent;
+  return { type: "message_update", message: { role: "assistant", responseId: event.message.responseId }, assistantMessageEvent: update };
+}
+
+// A hook may look at a message for up to two minutes before pi begins (pi-hooks-rules allows that much).
+const START_MS = Number(process.env.PI_PASEO_BRIDGE_START_MS ?? 130_000);
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isLive(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = net.connect(socketPath);
+    probe.once("connect", () => (probe.destroy(), resolve(true)));
+    probe.once("error", () => resolve(false));
   });
 }
 
-export default function piPaseoBridge(pi: ExtensionAPI) {
-  if (["0", "off", "false"].includes((process.env.PI_PASEO_BRIDGE ?? "").toLowerCase())) return;
-
+export default function paseoBridge(pi: ExtensionAPI) {
+  let ctx: ExtensionContext | null = null;
   let server: net.Server | null = null;
+  let socketPath: string | null = null;
   let client: net.Socket | null = null;
-  let currentSessionFile: string | null = null;
-  let currentPipePath: string | null = null;
-  let latestCtx: ExtensionContext | null = null;
-  let isCompacting = false;
-  let autoCompactionEnabled = true;
-  const importAttempted = new Set<string>();
-  let currentAgentId: string | null = null;
-  // Values Paseo just applied through the bridge; used to break the echo
-  // loop when pushing TUI-side changes back to the daemon.
-  let remoteAppliedModel: string | null = null;
-  let remoteAppliedThinking: string | null = null;
-  let titleAttempted = false;
+  let resuming = false; // Paseo has attached and is still putting back what it remembers of the session
+  let compacting = false;
+  let aborts = 0;
 
-  function paseoWsUrl(): string | null {
-    const host = process.env.PASEO_HOST?.trim();
-    if (!host) return "ws://127.0.0.1:6767/ws";
-    if (host.includes("://")) return null; // relay/offer URLs not supported for state sync
-    return `ws://${host}/ws`;
+  // The way to Paseo. It goes away when the daemon restarts, and after an hour without use.
+  let linking = false; // a paseo command that opens this session is running
+  let known = false; // Paseo has had this session open since the terminal opened it
+  let stopped = false; // used elsewhere, or archived or deleted in Paseo: leave it alone until /paseo-bridge sync
+  let asked = false; // /paseo-bridge sync
+  let complained = false;
+  let failures = 0;
+  let retryAt = 0;
+  let timer: NodeJS.Timeout | null = null;
+
+  // The answer in progress, for a Paseo that joins in the middle of it.
+  let running = false;
+  let responseId: string | undefined;
+  const written = new Map<number, { type: "text" | "thinking"; text: string }>();
+  let ended: unknown; // the assistant message in `written`, once it is complete
+  const tools = new Map<string, unknown[]>(); // start and end of this turn's tool calls
+  let held: unknown[] | null = null; // events kept back until Paseo has read the history and listens
+  // What Paseo has not seen while it was away. Paseo takes missing turns from the session file only as long as
+  // both histories agree, which /tree ends for good; so it gets the file as it was before, and then these.
+  let missed: unknown[] | null = null;
+  let lastBefore: { id: string; text: string } | undefined; // the last user message when the terminal opened
+  let missedFrom = 0; // size of the session file when they began
+  let phoneTurnSoon = 0; // Paseo begins a turn of the phone with get_commands; its message follows
+  let historyNext = false; // the next get_state comes right before Paseo reads the session file
+  const afterRelease: (() => void)[] = [];
+  let starting: ((invoked: boolean) => void) | null = null; // the phone's message that pi has not begun on
+  const submitted: unknown[] = []; // user messages whose entry id Paseo still waits for
+  const dialogs = new Map<string, (answer: string | undefined) => void>();
+  const questions = new Map<string, AskPrompt>(); // open ask_user_question calls
+
+  const send = (message: unknown) => {
+    if (client && !client.destroyed) client.write(`${JSON.stringify(message)}\n`);
+  };
+  const reply = (id: unknown, command: string, data?: unknown) =>
+    send({ type: "response", id, command, success: true, ...(data === undefined ? {} : { data }) });
+  const refuse = (id: unknown, command: string, error: string) => send({ type: "response", id, command, success: false, error });
+  /** For what happens in the session: it waits while Paseo is not listening yet. */
+  const emit = (message: unknown) => {
+    if (held) held.push(message);
+    else if (client) send(message);
+    else if (missed) record(missed, message);
+  };
+  function record(events: any[], message: any): void {
+    if (message.type === "tool_execution_update") return;
+    const update = message.assistantMessageEvent;
+    const last = events.at(-1)?.assistantMessageEvent;
+    if (last && update?.delta && last.type === update.type && last.contentIndex === update.contentIndex) {
+      events[events.length - 1] = { ...message, assistantMessageEvent: { ...update, delta: last.delta + update.delta } };
+    } else if (events.push(message) > 20_000) {
+      missed = null;
+      tell("Paseo 断开太久，中间说的话太多，手机上可能补不全。", "warning");
+    }
+  }
+  const notice = (message: string, notifyType = "info") => ({ type: "extension_ui_request", id: crypto.randomUUID(), method: "notify", message, notifyType });
+  const mark = (marker: string, payload: unknown) => notice(`${marker} ${JSON.stringify(payload)}`);
+  const tell = (message: string, type: "info" | "warning" | "error" = "info") => ctx?.ui.notify(message, type);
+  /** Nobody waits for these, and an error nobody catches ends the terminal's pi. */
+  const background = (work: Promise<unknown>) => void work.catch((error) => log(String(error?.stack ?? error)));
+
+  /** Stays above the input line; a notification at the start ends up above the whole conversation. */
+  const warn = (message: string) => ctx?.ui.setWidget("paseo-bridge", [`⚠ ${message}`]);
+
+  function captureEntries(reason: string, requestId?: string): void {
+    const entries = ctx?.sessionManager.getEntries() ?? [];
+    const treeEntries = entries.filter((entry: any) => entry.type === "message" && entry.message?.role === "user").map(userEntry);
+    send(mark(CAPTURE, { reason, requestId, treeEntries }));
   }
 
-  // The daemon hides non-legacy providers (including pi) from clients that
-  // do not declare a recent app version in their hello.
-  const PASEO_CLIENT_APP_VERSION = "0.1.110";
-
-  // Opens a connection to the Paseo daemon's WS API (hello handshake, then
-  // session-wrapped request/response correlated by requestId). Used for
-  // state the daemon only accepts as client requests (it caches
-  // model/thinking/titles and prefers the cache over anything visible
-  // through the provider RPC surface).
-  function openPaseoWs(): { request: (build: (requestId: string) => Record<string, unknown>) => Promise<any>; close: () => void } | null {
-    const url = paseoWsUrl();
-    if (!url) return null;
-    const WebSocketCtor = (globalThis as any).WebSocket;
-    if (typeof WebSocketCtor !== "function") {
-      debugLog("global WebSocket unavailable; cannot sync state to Paseo");
-      return null;
+  /** pi gives a user message its entry id after message_end; the message object stays the same one. */
+  function sendSubmitted(): void {
+    const entries = ctx?.sessionManager.getEntries() ?? [];
+    for (const message of [...submitted]) {
+      const entry = entries.find((candidate: any) => candidate.type === "message" && candidate.message === message);
+      if (!entry) continue;
+      submitted.splice(submitted.indexOf(message), 1);
+      emit(mark(SUBMITTED, { entry: userEntry(entry) }));
     }
-    const ws = new WebSocketCtor(url);
-    const pending = new Map<string, (payload: any) => void>();
-    debugLog(`paseo sync websocket connecting to ${url}`);
-    const opened = new Promise<void>((resolve, reject) => {
-      ws.onopen = () => {
-        debugLog("paseo sync websocket connected");
-        ws.send(
-          JSON.stringify({
-            type: "hello",
-            clientId: `pi-paseo-bridge-${process.pid}`,
-            clientType: "cli",
-            protocolVersion: 1,
-            appVersion: PASEO_CLIENT_APP_VERSION,
-          }),
-        );
-        resolve();
-      };
-      ws.onerror = (event: unknown) => {
-        debugLog(`paseo sync websocket error: ${String((event as any)?.message ?? "connection error")}`);
-        reject(new Error("connection error"));
-      };
+  }
+
+  /** What brings Paseo from the session file to where the answer is now. */
+  function soFar(): unknown[] {
+    if (!running) return [];
+    const saved = (ctx?.sessionManager.getEntries() ?? []).map((entry: any) => entry.message).filter(Boolean);
+    const message = { role: "assistant", responseId, content: [] };
+    return [
+      { type: "agent_start" },
+      { type: "turn_start" },
+      ...(written.size && !saved.includes(ended)
+        ? [
+            { type: "message_start", message },
+            ...[...written].map(([contentIndex, { type, text }]) => ({ type: "message_update", message, assistantMessageEvent: { type: `${type}_delta`, contentIndex, delta: text } })),
+            ...(ended ? [{ type: "message_end", message: ended }] : []),
+          ]
+        : []),
+      ...[...tools].filter(([id]) => !saved.some((one: any) => one.role === "toolResult" && one.toolCallId === id)).flatMap(([, events]) => events),
+    ];
+  }
+
+  /** Paseo went away, or was not there yet. */
+  function startMissing(): void {
+    const file = ctx?.sessionManager.getSessionFile();
+    missed = running ? [{ type: "agent_start" }, { type: "turn_start" }, ...[...tools.values()].filter((events) => events.length === 1).flat()] : [];
+    missedFrom = file && fs.existsSync(file) ? fs.statSync(file).size : 0;
+  }
+
+  /** The session file for Paseo to read: without what it gets as events, and nothing is added meanwhile. */
+  function historyFile(): string {
+    const content = fs.readFileSync(ctx!.sessionManager.getSessionFile()!);
+    const copy = `${socketPath}.history`;
+    fs.writeFileSync(copy, missed ? content.subarray(0, missedFrom) : content, { mode: 0o600 });
+    return copy;
+  }
+
+  /**
+   * In a turn that the phone began, Paseo takes any end of a run for the end of that turn, and any user message
+   * for the one from the phone. So what it missed goes in as text there.
+   */
+  function insidePhoneTurn(events: any[]): unknown[] {
+    const kept = events.flatMap((event) => {
+      if (["agent_start", "turn_start", "turn_end", "agent_end"].includes(event.type)) return [];
+      const [marker, entry] = [String(event.message ?? "").split(" ", 1)[0], event.message];
+      if (marker !== SUBMITTED) return [event];
+      return asText(`（终端里问的）${JSON.parse(entry.slice(SUBMITTED.length)).entry.text}\n\n`);
     });
-    opened.catch(() => {}); // avoid unhandled rejection when nothing awaits yet
-    ws.onclose = (event: { code?: unknown; reason?: unknown }) => {
-      debugLog(`paseo sync websocket closed (code=${String(event?.code ?? "unknown")}, reason=${String(event?.reason ?? "none")})`);
-    };
-    ws.onmessage = (event: { data: unknown }) => {
-      try {
-        const msg = JSON.parse(String(event.data));
-        const payload = msg?.type === "session" ? msg.message?.payload : undefined;
-        const resolver = payload?.requestId ? pending.get(payload.requestId) : undefined;
-        if (resolver) {
-          pending.delete(payload.requestId);
-          debugLog(`paseo sync response received for ${payload.requestId}`);
-          resolver(payload);
-        } else if (msg?.type === "session") {
-          debugLog(`paseo sync received uncorrelated session message (requestId=${String(payload?.requestId ?? "none")})`);
-        }
-      } catch {
-        // initial state snapshot or binary frame - ignore
-      }
-    };
+    return running ? [{ type: "agent_start" }, { type: "turn_start" }, ...kept] : kept;
+  }
+
+  /** An error from while Paseo was away is shown, but it is no news to alert the phone about. */
+  function withoutAlarm(event: any): unknown[] {
+    const error = event.type === "agent_end" && event.messages[0]?.errorMessage;
+    return error ? [...asText(`（出错：${error}）\n\n`), { type: "agent_end", messages: [] }] : [event];
+  }
+
+  function asText(text: string): unknown[] {
+    const message = { role: "assistant", content: [] };
+    return [{ type: "message_start", message }, { type: "message_update", message, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text } }, { type: "message_end", message }];
+  }
+
+  function release(phoneTurn = false): void {
+    if (!held) return;
+    if (!phoneTurn && Date.now() - phoneTurnSoon < 1500) {
+      const socket = client;
+      setTimeout(() => client === socket && release(), 1600);
+      return;
+    }
+    // A question that has its answer would open on the phone and stay there.
+    const answered = new Set(held.filter((event: any) => event.type === "tool_execution_end" && event.toolName === "ask_user_question").map((event: any) => event.toolCallId));
+    const shown = held.filter((event: any) => event.type !== "tool_execution_start" || !answered.has(event.toolCallId));
+    const news = missed ? shown.flatMap(withoutAlarm) : shown;
+    const events = phoneTurn ? insidePhoneTurn(news) : news;
+    held = missed = null;
+    fs.rmSync(`${socketPath}.history`, { force: true });
+    for (const event of events) send(event);
+    for (const question of questions.values()) background(askPaseo(question));
+    for (const then of afterRelease.splice(0)) then();
+  }
+
+  function state(): Record<string, unknown> {
+    const session = ctx!.sessionManager;
     return {
-      async request(build) {
-        await opened;
-        const requestId = crypto.randomUUID();
-        return await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            pending.delete(requestId);
-            debugLog(`paseo sync request timed out: ${requestId}`);
-            reject(new Error("timeout"));
-          }, 5000);
-          pending.set(requestId, (payload) => {
-            clearTimeout(timer);
-            resolve(payload);
-          });
-          const message = build(requestId);
-          debugLog(`paseo sync sending ${String(message.type ?? "unknown")} (requestId=${requestId})`);
-          ws.send(JSON.stringify({ type: "session", message }));
-        });
-      },
-      close() {
-        try {
-          ws.close();
-        } catch {
-          // already closed
-        }
-      },
-    };
-  }
-
-  function paseoSessionRequest(buildMessage: (requestId: string) => Record<string, unknown>, label: string): void {
-    const conn = openPaseoWs();
-    if (!conn) return;
-    conn
-      .request(buildMessage)
-      .then((payload) => {
-        const ok = payload.accepted ?? payload.ok;
-        debugLog(`paseo sync ${label}: ${ok ? "accepted" : `rejected: ${payload.error}`}`);
-      })
-      .catch((err) => debugLog(`paseo sync ${label}: ${String(err?.message ?? err)}`))
-      .finally(() => conn.close());
-  }
-
-  // The sidebar labels workspaces by branch name; give the workspace the
-  // session title, prefixed so it's clear the session started in a terminal.
-  async function setPaseoWorkspaceTitle(agentId: string, title: string): Promise<void> {
-    const conn = openPaseoWs();
-    if (!conn) return;
-    const workspaceTitle = `[TUI] ${title}`;
-    try {
-      const fetched = await conn.request((requestId) => ({ type: "fetch_agent_request", agentId, requestId }));
-      const workspaceId = fetched?.agent?.workspaceId;
-      if (!workspaceId) {
-        debugLog(`workspace title: agent ${agentId} has no workspaceId (${fetched?.error ?? "no error"})`);
-        return;
-      }
-      const result = await conn.request((requestId) => ({
-        type: "workspace.title.set.request",
-        workspaceId,
-        title: workspaceTitle,
-        requestId,
-      }));
-      debugLog(`paseo sync workspace title "${workspaceTitle}": ${result.accepted ? "accepted" : `rejected: ${result.error}`}`);
-    } catch (err) {
-      debugLog(`workspace title failed: ${String(err)}`);
-    } finally {
-      conn.close();
-    }
-  }
-
-  function pushAgentConfigToPaseo(kind: "model" | "thinking", value: string | null): void {
-    if (!currentAgentId) return;
-    const agentId = currentAgentId;
-    paseoSessionRequest(
-      (requestId) =>
-        kind === "model"
-          ? { type: "set_agent_model_request", agentId, modelId: value, requestId }
-          : { type: "set_agent_thinking_request", agentId, thinkingOptionId: value, requestId },
-      `${kind}=${value}`,
-    );
-  }
-
-  function modelToId(model: { provider?: string; id?: string } | null | undefined): string | null {
-    return model?.provider && model.id ? `${model.provider}/${model.id}` : null;
-  }
-
-  function send(obj: unknown): void {
-    if (!client || client.destroyed) return;
-    try {
-      client.write(`${JSON.stringify(obj)}\n`);
-    } catch (err) {
-      debugLog(`send failed: ${String(err)}`);
-    }
-  }
-
-  function notifyTui(message: string): void {
-    if (latestCtx?.mode !== "tui") return;
-    try {
-      latestCtx.ui.notify(message, "info");
-    } catch (err) {
-      debugLog(`notifyTui failed: ${String(err)}`);
-    }
-  }
-
-  function notifyEvent(message: string): void {
-    send({
-      type: "extension_ui_request",
-      id: crypto.randomUUID(),
-      method: "notify",
-      message,
-      notifyType: "info",
-    });
-  }
-
-  function capturedUserEntries(ctx: ExtensionContext): Array<{ id: string; parentId: string | null; text: string }> {
-    return ctx.sessionManager
-      .getEntries()
-      .filter((entry: any) => entry.type === "message" && entry.message?.role === "user")
-      .map((entry: any) => ({
-        id: entry.id,
-        parentId: entry.parentId ?? null,
-        text: readTextContent(entry.message.content),
-      }));
-  }
-
-  function emitEntryCapture(ctx: ExtensionContext | null, reason: string, requestId?: string): void {
-    if (!ctx) return;
-    try {
-      const entries = capturedUserEntries(ctx);
-      notifyEvent(`${ENTRY_CAPTURE_MARKER} ${JSON.stringify({ reason, requestId, entries })}`);
-    } catch (err) {
-      debugLog(`entry capture failed: ${String(err)}`);
-    }
-  }
-
-  function emitCommandResult(requestId: string, result: { ok: boolean; result?: unknown; error?: string }): void {
-    notifyEvent(`${COMMAND_RESULT_MARKER} ${JSON.stringify({ requestId, ...result })}`);
-  }
-
-  const success = (id: unknown, command: string, data?: unknown) => ({
-    type: "response",
-    id,
-    command,
-    success: true,
-    ...(data !== undefined ? { data } : {}),
-  });
-  const failure = (id: unknown, command: string, error: string) => ({
-    type: "response",
-    id,
-    command,
-    success: false,
-    error,
-  });
-
-  function buildState(): Record<string, unknown> {
-    const ctx = latestCtx;
-    const sm = ctx?.sessionManager;
-    const messageCount = sm ? sm.getEntries().filter((e: any) => e.type === "message").length : 0;
-    return {
-      model: ctx?.model ?? null,
+      model: ctx!.model ?? null,
       thinkingLevel: pi.getThinkingLevel(),
-      isStreaming: ctx ? !ctx.isIdle() : false,
-      isCompacting,
-      sessionFile: sm?.getSessionFile(),
-      sessionId: sm?.getSessionId(),
-      sessionName: sm?.getSessionName(),
-      autoCompactionEnabled,
-      messageCount,
-      pendingMessageCount: ctx?.hasPendingMessages() ? 1 : 0,
-      contextUsage: ctx?.getContextUsage(),
+      isStreaming: !ctx!.isIdle(),
+      isCompacting: compacting && !ctx!.isIdle(),
+      sessionFile: session.getSessionFile(),
+      sessionId: session.getSessionId(),
+      sessionName: session.getSessionName(),
+      autoCompactionEnabled: true,
+      messageCount: session.getEntries().filter((entry: any) => entry.type === "message").length,
+      pendingMessageCount: ctx!.hasPendingMessages() ? 1 : 0,
+      contextUsage: ctx!.getContextUsage(),
     };
   }
 
-  function handlePrompt(cmd: any): void {
-    const message: string = typeof cmd.message === "string" ? cmd.message : "";
-    if (message.startsWith(`/${CAPTURE_COMMAND}`)) {
-      const payload = decodeCommandPayload(message.slice(CAPTURE_COMMAND.length + 1));
-      emitEntryCapture(latestCtx, "command", typeof payload?.requestId === "string" ? payload.requestId : undefined);
-      send(success(cmd.id, "prompt"));
+  async function prompt(command: any): Promise<void> {
+    const text = String(command.message ?? "");
+    const [name, payload] = text.split(" ", 2);
+    if (name === "/paseo_capture_entries" || name === "/paseo_tree") {
+      const { requestId, reason } = JSON.parse(Buffer.from(payload ?? "", "base64url").toString("utf8"));
+      if (name === "/paseo_tree") send(mark(COMMAND_RESULT, { requestId, ok: false, error: "这个对话开在终端里，回退请在终端里用 /tree" }));
+      else captureEntries("command", requestId);
+      historyNext = reason === "history";
+      reply(command.id, "prompt");
       return;
     }
-    if (message.startsWith(`/${TREE_COMMAND}`)) {
-      const payload = decodeCommandPayload(message.slice(TREE_COMMAND.length + 1));
-      if (typeof payload?.requestId === "string") {
-        emitCommandResult(payload.requestId, {
-          ok: false,
-          error: "Timeline rewind is not supported for terminal-attached pi sessions",
+    await submit(command, "followUp");
+    // A plugin's command may end without a model run: Paseo finds that out itself when nothing is claimed here.
+    if (text.startsWith("/") && pi.getCommands().some((one) => one.source === "extension" && one.name === name.slice(1))) return reply(command.id, "prompt", {});
+    if (!ctx!.isIdle()) return reply(command.id, "prompt", { agentInvoked: true });
+    // Only the start of a run shows that pi took the message: a plugin may have dealt with it, or it failed.
+    starting?.(true);
+    const answer = (invoked: boolean) => {
+      if (starting === answer) starting = null;
+      if (!invoked) send(notice("终端里的 pi 没有开始回答这条消息，原因看终端。", "warning"));
+      reply(command.id, "prompt", { agentInvoked: invoked });
+    };
+    starting = answer;
+    while (starting === answer) {
+      await sleep(START_MS);
+      if (starting === answer && ctx?.isIdle() !== false) answer(false);
+    }
+  }
+
+  async function submit(command: any, deliverAs: "steer" | "followUp"): Promise<void> {
+    // Busy without a run: /compact or the summary of a /tree, and pi refuses messages meanwhile.
+    for (const before = aborts; !ctx!.isIdle() && !running; await sleep(50)) if (aborts !== before) throw new Error("停止了，这条消息没有发出去");
+    const text = String(command.message ?? "");
+    const content = command.images?.length ? [{ type: "text", text }, ...command.images] : text;
+    const prompted = command.type === "prompt";
+    pi.sendUserMessage(content as any, { ...(prompted ? { expandPromptTemplates: true } : {}), ...(prompted && ctx!.isIdle() ? {} : { deliverAs }) });
+  }
+
+  async function handle(command: any): Promise<void> {
+    const { id, type } = command;
+    if (type === "paseo_bridge" && command.event === "hello") return;
+    const restoring = resuming && type === "set_model";
+    if (type !== "get_state" && type !== "get_available_models") resuming = false;
+    // While Paseo opens a session it only asks and sets things. Someone who writes or stops is listening.
+    if (!/^[gs]et_/.test(type) && !String(command.message ?? "").startsWith("/paseo_")) release(type === "prompt");
+    switch (type) {
+      case "prompt":
+        return prompt(command);
+      case "steer":
+      case "follow_up":
+        reply(id, type); // Paseo waits a minute at most, a compaction may take longer
+        return submit(command, type === "steer" ? "steer" : "followUp");
+      case "abort":
+        // An open question does not listen to the abort: it would stay on the terminal's screen.
+        for (const toolCallId of questions.keys()) pi.events.emit("rpiv:ask-user:answer", { toolCallId, cancel: true });
+        aborts++;
+        ctx!.abort();
+        // pi answers once the run has ended; Paseo takes an aborted message after the answer for an error.
+        for (let i = 0; i < 100 && !ctx!.isIdle(); i++) await sleep(50);
+        return reply(id, type);
+      case "get_state":
+        if (historyNext && held) {
+          historyNext = false;
+          held = missed ?? soFar();
+          const entries = ctx!.sessionManager.getEntries();
+          if (!missed) submitted.splice(0, Infinity, ...submitted.filter((message) => !entries.some((entry: any) => entry.message === message)));
+          return reply(id, type, { ...state(), sessionFile: historyFile() });
+        }
+        return reply(id, type, state());
+      case "paseo_bridge": // "again": the shim is back after /reload; Paseo noticed nothing
+        resuming = false;
+        return;
+      case "get_messages": {
+        const entries = ctx!.sessionManager.buildContextEntries();
+        return reply(id, type, { messages: entries.filter((entry: any) => entry.type === "message").map((entry: any) => entry.message) });
+      }
+      case "get_session_stats":
+        return reply(id, type, { contextUsage: ctx!.getContextUsage() });
+      case "get_commands":
+        phoneTurnSoon = Date.now();
+        return reply(id, type, { commands: pi.getCommands() });
+      case "get_available_models":
+        return reply(id, type, { models: ctx!.modelRegistry.getAvailable() });
+      case "set_model": {
+        // The terminal's model is the newer choice.
+        if (restoring) return reply(id, type, ctx!.model);
+        const model = ctx!.modelRegistry.find(command.provider, command.modelId);
+        if (!model || !(await pi.setModel(model))) return refuse(id, type, `Model not available: ${command.provider}/${command.modelId}`);
+        return reply(id, type, model);
+      }
+      case "set_thinking_level":
+        pi.setThinkingLevel(command.level);
+        return reply(id, type);
+      case "compact":
+        ctx!.compact({
+          customInstructions: command.customInstructions,
+          onComplete: () => reply(id, type),
+          onError: (error: Error) => refuse(id, type, error.message),
         });
-      }
-      send(success(cmd.id, "prompt"));
-      return;
+        return;
+      case "extension_ui_response":
+        dialogs.get(id)?.(command.cancelled ? undefined : command.value);
+        return;
+      default:
+        // Word for word what pi says: Paseo recognises it for clear_queue and goes on to abort.
+        return refuse(id, type, `Unknown command: ${type}`);
     }
-    const content = Array.isArray(cmd.images) && cmd.images.length > 0
-      ? [{ type: "text", text: message }, ...cmd.images]
-      : message;
-    const streaming = latestCtx ? !latestCtx.isIdle() : false;
-    pi.sendUserMessage(content as any, streaming ? { deliverAs: "followUp" } : undefined);
-    send(success(cmd.id, "prompt", { agentInvoked: true }));
   }
 
-  async function handleCommand(cmd: any): Promise<void> {
-    const id = cmd.id;
-    const type: string = cmd.type;
+  /** The first words tell a shim from anything else, which must not push Paseo out: it would miss what is said then. */
+  function greet(socket: net.Socket, first: string): void {
+    if (first.startsWith('{"type":"paseo_bridge"')) return attach(socket, first);
+    log("refused a connection that is not the shim's");
+    let id: unknown;
     try {
-      switch (type) {
-        case "prompt":
-          handlePrompt(cmd);
-          return;
-        case "steer":
-          pi.sendUserMessage(cmd.message, { deliverAs: "steer" });
-          send(success(id, type));
-          return;
-        case "follow_up":
-          pi.sendUserMessage(cmd.message, { deliverAs: "followUp" });
-          send(success(id, type));
-          return;
-        case "abort":
-          latestCtx?.abort();
-          send(success(id, type));
-          return;
-        case "get_state":
-          send(success(id, type, buildState()));
-          return;
-        case "get_messages": {
-          const entries = latestCtx?.sessionManager.buildContextEntries() ?? [];
-          const messages = entries.filter((e: any) => e.type === "message").map((e: any) => e.message);
-          send(success(id, type, { messages }));
-          return;
-        }
-        case "get_available_models":
-          send(success(id, type, { models: latestCtx?.modelRegistry.getAvailable() ?? [] }));
-          return;
-        case "set_model": {
-          const model = latestCtx?.modelRegistry.find(cmd.provider, cmd.modelId);
-          if (!model) {
-            send(failure(id, type, `Model not found: ${cmd.provider}/${cmd.modelId}`));
-            return;
-          }
-          remoteAppliedModel = modelToId(model);
-          const ok = await pi.setModel(model);
-          if (!ok) {
-            send(failure(id, type, `No API key available for ${cmd.provider}/${cmd.modelId}`));
-            return;
-          }
-          send(success(id, type, model));
-          return;
-        }
-        case "set_thinking_level":
-          remoteAppliedThinking = cmd.level;
-          pi.setThinkingLevel(cmd.level);
-          send(success(id, type));
-          return;
-        case "get_session_stats":
-          send(success(id, type, { contextUsage: latestCtx?.getContextUsage() }));
-          return;
-        case "get_commands":
-          send(success(id, type, { commands: pi.getCommands() }));
-          return;
-        case "compact":
-          latestCtx?.compact(cmd.customInstructions ? { customInstructions: cmd.customInstructions } : undefined);
-          send(success(id, type));
-          return;
-        case "set_auto_compaction":
-          autoCompactionEnabled = Boolean(cmd.enabled);
-          send(success(id, type));
-          return;
-        case "extension_ui_response":
-          // v1: extension UI dialogs render in the TUI only; nothing pending here.
-          return;
-        default:
-          send(failure(id, type ?? "unknown", `Unsupported command for terminal-attached session: ${type}`));
-      }
-    } catch (err) {
-      debugLog(`command ${type} failed: ${String(err)}`);
-      send(failure(id, type ?? "unknown", err instanceof Error ? err.message : String(err)));
-    }
+      id = JSON.parse(first.split("\n", 1)[0]).id;
+    } catch {}
+    const error = "This socket is for Paseo only. From a script: paseo send ID TEXT, paseo stop ID (paseo ls shows the ID)";
+    socket.end(`${JSON.stringify({ type: "response", id, success: false, error })}\n`);
   }
 
-  function attachClient(socket: net.Socket): void {
+  function attach(socket: net.Socket, first: string): void {
+    client?.destroy(); // Paseo restarted its side
     client = socket;
-    socket.setNoDelay?.(true);
+    resuming = true;
+    stopped = historyNext = false;
+    phoneTurnSoon = 0;
+    if (!linking) known = true;
+    if (!missed) submitted.length = 0;
+    held = missed ?? soFar();
     let buffer = "";
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      for (;;) {
-        const newline = buffer.indexOf("\n");
-        if (newline === -1) break;
-        const line = buffer.slice(0, newline).replace(/\r$/, "");
-        buffer = buffer.slice(newline + 1);
-        if (!line.trim()) continue;
-        let parsed: unknown;
+    const read = (chunk: string) => {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop()!;
+      for (const line of lines.filter((one) => one.trim())) {
+        let command: any;
         try {
-          parsed = JSON.parse(line);
-        } catch {
-          debugLog(`ignoring non-JSON line from client: ${line.slice(0, 200)}`);
+          command = JSON.parse(line);
+        } catch {}
+        if (typeof command?.type !== "string") {
+          log(`not a command: ${line.slice(0, 200)}`);
           continue;
         }
-        void handleCommand(parsed);
+        log(`<- ${command.type}`);
+        handle(command).catch((error) => refuse(command.id, command.type, String(error?.message ?? error)));
       }
-    });
-    const detach = () => {
-      if (client === socket) client = null;
-      debugLog("client disconnected");
     };
-    socket.on("close", detach);
-    socket.on("error", (err) => {
-      debugLog(`client socket error: ${String(err)}`);
-      detach();
-    });
-    debugLog("client connected");
-    notifyTui("Paseo attached to this session");
-    // Prime Paseo's user-entry capture, mirroring what its injected
-    // extension does on session_start.
-    emitEntryCapture(latestCtx, "session_start");
-  }
-
-  function stopServer(): void {
-    if (client) {
-      try {
-        client.destroy();
-      } catch {
-        // already gone
-      }
+    socket.on("data", read);
+    socket.on("close", () => {
+      if (client !== socket) return;
       client = null;
-    }
-    if (server) {
-      try {
-        server.close();
-      } catch {
-        // already closed
-      }
-      server = null;
-    }
-    if (currentPipePath && process.platform !== "win32") {
-      try {
-        fs.unlinkSync(currentPipePath);
-      } catch {
-        // absent - fine
-      }
-    }
-    currentPipePath = null;
-    currentSessionFile = null;
-    currentAgentId = null;
-    remoteAppliedModel = null;
-    remoteAppliedThinking = null;
-    titleAttempted = false;
-  }
-
-  function startServer(sessionFile: string): void {
-    const pipePath = pipePathForSession(sessionFile);
-    if (process.platform !== "win32") {
-      fs.mkdirSync(path.dirname(pipePath), { recursive: true, mode: 0o700 });
-      try {
-        fs.unlinkSync(pipePath);
-      } catch {
-        // no stale socket
-      }
-    }
-    const srv = net.createServer((socket) => {
-      if (client) {
-        try {
-          socket.write(
-            `${JSON.stringify({
-              type: "response",
-              id: null,
-              command: "connect",
-              success: false,
-              error: "pi-paseo-bridge: another controller is already attached to this session",
-            })}\n`,
-          );
-        } catch {
-          // best effort
-        }
-        socket.destroy();
-        return;
-      }
-      attachClient(socket);
+      if (!held) startMissing();
+      held = starting = null;
+      afterRelease.length = 0;
+      for (const answer of dialogs.values()) answer(undefined);
+      retryAt = Math.max(retryAt, Date.now() + 2000); // an archived session is marked so a moment later
+      log("detached");
     });
-    srv.on("error", (err) => {
-      debugLog(`server error: ${String(err)}`);
-    });
-    srv.listen(pipePath, () => {
-      if (process.platform !== "win32") {
-        try {
-          fs.chmodSync(pipePath, 0o600);
-        } catch {
-          // best effort
-        }
-      }
-      debugLog(`listening on ${pipePath} for ${sessionFile}`);
-    });
-    server = srv;
-    currentPipePath = pipePath;
-    currentSessionFile = sessionFile;
+    captureEntries("session_start");
+    // Opened from the phone: nothing tells when Paseo listens. link() knows.
+    if (!linking) setTimeout(() => client === socket && !linking && release(), 1000);
+    log("attached");
+    read(first);
   }
 
-  const agentMapFile = path.join(os.homedir(), ".pi", "paseo-bridge", "agents.json");
-
-  function agentMapKey(sessionFile: string): string {
-    const resolved = path.resolve(sessionFile);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  }
-
-  function readAgentMap(): Record<string, string> {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(agentMapFile, "utf8"));
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
+  async function listen(sessionFile: string): Promise<boolean> {
+    const at = socketFor(sessionFile);
+    fs.mkdirSync(BRIDGE_DIR, { recursive: true, mode: 0o700 });
+    if (await isLive(at)) {
+      warn("这个对话已经开在另一个终端里了，两边一起用会分成两支。");
+      return false;
     }
+    fs.rmSync(at, { force: true });
+    server = net.createServer((socket) => {
+      // The probe of another terminal connects and leaves without a word.
+      socket.setEncoding("utf8").once("data", (first) => greet(socket, String(first)));
+      socket.on("error", () => {});
+    });
+    socketPath = at;
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(at, resolve);
+    });
+    fs.chmodSync(at, 0o600);
+    return true;
   }
 
-  function writeAgentMapEntry(sessionFile: string, agentId: string): void {
-    try {
-      fs.mkdirSync(path.dirname(agentMapFile), { recursive: true });
-      const map = readAgentMap();
-      map[agentMapKey(sessionFile)] = agentId;
-      fs.writeFileSync(agentMapFile, `${JSON.stringify(map, null, 2)}\n`);
-    } catch (err) {
-      debugLog(`could not persist agent map: ${String(err)}`);
-    }
+  function close(reason?: string): void {
+    // The shim waits for the socket to come back after /reload, instead of starting a pi of its own.
+    if (reason === "reload") client?.end(`${JSON.stringify({ type: "paseo_bridge", event: "reload" })}\n`);
+    else client?.end();
+    server?.close();
+    if (timer) clearInterval(timer);
+    if (socketPath) for (const file of [socketPath, `${socketPath}.history`]) fs.rmSync(file, { force: true });
+    client = server = socketPath = timer = ctx = held = missed = starting = null;
+    running = linking = known = stopped = asked = false;
+    questions.clear();
   }
 
-  function adoptAgent(agentId: string, reused: boolean): void {
-    currentAgentId = agentId;
-    debugLog(`paseo agent id: ${agentId}${reused ? " (reused)" : ""}`);
-    // Align Paseo's cached model/thinking with the TUI's live values. The
-    // import-time descriptor scan can be stale or empty.
-    pushAgentConfigToPaseo("model", modelToId(latestCtx?.model));
-    pushAgentConfigToPaseo("thinking", pi.getThinkingLevel() ?? null);
-    notifyTui(reused ? "Session reconnected in Paseo" : "Session imported into Paseo");
-    // Resumed sessions already have history (and possibly a name); sync the
-    // title now instead of waiting for the next turn.
-    if (latestCtx) void maybeGenerateSessionTitle(latestCtx);
-  }
-
-  function registerWithPaseo(sessionFile: string, cwd: string): void {
-    if (process.env.PI_PASEO_BRIDGE_NO_IMPORT) return;
-    if (importAttempted.has(sessionFile)) return;
-    importAttempted.add(sessionFile);
-    const cli = resolvePaseoCli();
-    if (!cli) {
-      debugLog("paseo CLI not found; session will not auto-appear (set PASEO_CLI)");
+  /** Makes Paseo open this session, which starts the shim. pi writes the file only with the first answer. */
+  async function link(): Promise<void> {
+    const file = ctx?.sessionManager.getSessionFile();
+    const here = server;
+    if (client || linking || stopped || !here || !file || !fs.existsSync(file) || !installed()) return;
+    const agent = findAgent(file);
+    if (!agent && known) {
+      stopped = true; // archived or deleted over there; what is said now follows when the phone opens it again
       return;
     }
-    const hostArgs = process.env.PASEO_HOST ? ["--host", process.env.PASEO_HOST] : [];
-    const runImport = () => {
-      const args = ["import", "--provider", "pi", sessionFile, "--cwd", cwd, "--json", ...hostArgs];
-      runPaseoCli(cli, args, (code, output) => {
-        debugLog(`paseo import exited ${code}: ${output.slice(0, 500)}`);
-        if (code !== 0) return;
-        try {
-          const jsonStart = output.indexOf("{");
-          if (jsonStart === -1) return;
-          const result = JSON.parse(output.slice(jsonStart));
-          if (typeof result.agentId === "string" && result.agentId) {
-            writeAgentMapEntry(sessionFile, result.agentId);
-            adoptAgent(result.agentId, false);
-          }
-        } catch (err) {
-          debugLog(`could not parse import output: ${String(err)}`);
+    if (!agent && !asked && !auto()) return;
+    if (!agent) missed = null; // it begins with the whole file
+    // Once Paseo has reached this terminal, "running" is the terminal's own answer.
+    if (agent?.running && !known) {
+      stopped = true;
+      missed = null;
+      return warn("手机上这个对话还在回复。等它停下，再退出 pi 重新打开，不然会分成两支。");
+    }
+    linking = true;
+    // Setting what is set opens the session like the phone does: it leaves a phone alone that was faster. The
+    // first time the session may have a pi of its own over there, and only a reload ends that.
+    let result = known && agent ? await paseo(["agent", "update", agent.id, "--thinking", pi.getThinkingLevel(), "--json"]) : null;
+    if (server !== here) return; // the terminal has gone on to another session
+    if (!client) {
+      result = agent
+        ? await paseo(["agent", "reload", agent.id, "--json"])
+        : await paseo(["import", "--provider", "pi", file, "--cwd", ctx!.cwd, "--json"]);
+    }
+    if (server !== here) return;
+    const { code, output } = result ?? { code: 0, output: "" };
+    linking = false;
+    release();
+    if (client) {
+      if (agent && !known) background(checkHistory(agent.id));
+      known = true;
+      failures = 0;
+      complained = false;
+      return;
+    }
+    retryAt = Date.now() + Math.min(300_000, 5000 * 2 ** failures++);
+    if (!complained) tell(`没连上 Paseo，会自动再试：${code === 0 ? "它没有用这个插件的启动脚本，退出 pi 再打开试试" : errorIn(output).slice(0, 200)}`, "warning");
+    complained = true;
+  }
+
+  /** Paseo does not say so when the two histories differ and it left out what it did not have. */
+  async function checkHistory(agentId: string): Promise<void> {
+    const last = lastBefore; // what came later is on its way as events
+    const here = server;
+    const { code, output } = await paseo(["logs", agentId, "--json"]);
+    if (code !== 0 || !last || server !== here) return;
+    // A message from the phone has an id of its own there, so only its text can be compared, and not even that
+    // when pi has put a template or skill in its place.
+    const there = JSON.parse(output).items.filter((item: any) => item.type === "user_message");
+    if (there.some((item: any) => item.messageId === last.id) || there.slice(-3).some((item: any) => item.text === last.text || item.text.startsWith("/"))) return;
+    warn("手机上缺了这个对话的几句，输入 /paseo-bridge sync 补全");
+  }
+
+  /** Puts the whole session on the phone, whatever is there now. Paseo never fills gaps, so it starts over. */
+  async function sync(): Promise<void> {
+    if (!installed()) return tell("还没装好，先运行 /paseo-bridge install", "warning");
+    if (!daemonRuns()) return tell("Paseo 没开，先运行 paseo daemon start", "warning");
+    if (running || !ctx!.isIdle()) return tell("模型还在忙，等它停下再运行一次。", "warning");
+    await open();
+    const file = ctx!.sessionManager.getSessionFile();
+    const here = server;
+    if (!here || !file) return; // open() has said why
+    while (linking) await sleep(100);
+    asked = true;
+    if (!fs.existsSync(file)) return tell("模型回第一句话以后，这个对话就会出现在手机上。");
+    const old = findAgents(file);
+    if (old.some((agent) => agent.running) && !known) return tell("手机上这个对话还在回复，等它停下再运行一次。", "warning");
+    linking = true; // the timer keeps out
+    tell("正在同步…");
+    for (const { id } of old) {
+      const { code, output } = await paseo(["delete", id, "--json"]);
+      if (server !== here) return;
+      if (code === 0) continue;
+      linking = false;
+      return tell(`没同步成：${errorIn(output).slice(0, 200)}`, "error");
+    }
+    for (let i = 0; i < 50 && client; i++) await sleep(100);
+    ctx!.ui.setWidget("paseo-bridge", undefined);
+    linking = stopped = known = complained = false;
+    retryAt = failures = 0;
+    await link();
+    if (server !== here || !client) return; // link() has said why, and tries again
+    const title = old.find((agent) => !agent.archived)?.title ?? old[0]?.title;
+    const id = findAgent(file)?.id;
+    if (title && id) await paseo(["agent", "update", id, "--name", title, "--json"]);
+    tell("同步好了，手机上是完整的对话。手机上原来开着的那一页要退出来重新点进去。");
+  }
+
+  function retry(): void {
+    if (client || Date.now() < retryAt || ((known || complained) && !daemonRuns())) return;
+    background(link());
+  }
+
+  const auto = () => readJson(SETTINGS)?.auto !== false;
+  const installed = () => Boolean(readJson(PASEO_CONFIG)?.agents?.providers?.pi?.command?.includes(SHIM));
+
+  /** The socket is there whatever the settings say: without it Paseo would start a second pi on this session. */
+  async function open(): Promise<void> {
+    const file = ctx?.sessionManager.getSessionFile();
+    if (server || !file || !(await listen(file))) return;
+    if (findAgent(file)) startMissing();
+    lastBefore = ctx!.sessionManager.getBranch().filter((entry: any) => entry.type === "message" && entry.message.role === "user").map(userEntry).at(-1);
+    timer = setInterval(retry, 3000);
+    timer.unref();
+  }
+
+  // --- pi events -----------------------------------------------------------------------------------------
+
+  const enabled = (context: ExtensionContext) => context.mode === "tui" && !process.env.PI_PASEO_BRIDGE_OFF;
+
+  pi.on("session_start", async (event, context) => {
+    ctx = context;
+    if (!enabled(context)) return;
+    await open().catch((error) => log(String(error)));
+    if (event.reason === "reload") retryAt = Date.now() + 4000; // the shim comes back by itself
+    else background(link());
+  });
+  pi.on("session_shutdown", async (event) => close(event.reason));
+
+  for (const name of FORWARDED) {
+    (pi as any).on(name, async (event: any, context: ExtensionContext) => {
+      ctx = context;
+      if (!server) return;
+      const assistant = event.message?.role === "assistant";
+      if (name === "agent_start") {
+        running = true;
+        starting?.(true);
+      }
+      if (name === "agent_end") running = false;
+      if (name === "turn_start" || name === "agent_end") tools.clear();
+      if (name === "message_start" && assistant) sendSubmitted();
+      if (name === "message_start" && assistant) {
+        written.clear();
+        ended = undefined;
+      }
+      if (name === "message_end" && assistant) ended = event.message;
+      if (name === "message_update") {
+        const { type, contentIndex, delta } = event.assistantMessageEvent;
+        responseId = event.message.responseId;
+        if (type === "text_delta" || type === "thinking_delta") {
+          const part = written.get(contentIndex) ?? { type: type === "text_delta" ? "text" : "thinking", text: "" };
+          part.text += delta;
+          written.set(contentIndex, part as any);
         }
+      }
+      if (name === "message_end" && event.message?.role === "user") submitted.push(event.message);
+      if (name === "tool_execution_start") tools.set(event.toolCallId, [event]);
+      if (name === "tool_execution_end") tools.get(event.toolCallId)?.push(event);
+      emit(slim(event));
+      if (name === "turn_end") {
+        sendSubmitted();
+        captureEntries("turn_end");
+      }
+      if (name === "message_end" || name === "agent_end") retry();
+    });
+  }
+
+  pi.on("session_before_compact", async (event: any) => {
+    compacting = true;
+    emit({ type: "compaction_start", reason: event.reason });
+  });
+  pi.on("session_compact", async (event: any) => {
+    compacting = false;
+    emit({ type: "compaction_end", reason: event.reason });
+  });
+  pi.on("session_compact_failed", async () => {
+    compacting = false;
+    emit({ type: "compaction_end" });
+  });
+  pi.on("thinking_level_select", async (event) => emit({ type: "thinking_level_changed", level: event.level }));
+
+  // --- ask_user_question: the terminal and the phone show it together, the first answer counts ------------
+
+  const dialog: Dialog = (request) =>
+    new Promise((resolve) => {
+      const id = crypto.randomUUID();
+      dialogs.set(id, (answer) => {
+        dialogs.delete(id);
+        resolve(answer);
       });
+      send({ type: "extension_ui_request", id, ...request });
+    });
+
+  async function askPaseo(question: AskPrompt): Promise<void> {
+    if (!client || held) return; // release() asks then
+    const from = client;
+    const answer = await askThroughDialogs(question, dialog);
+    // Paseo went away, or the terminal was faster: nothing to pass on.
+    if (client !== from || !questions.has(question.toolCallId)) return;
+    pi.events.emit("rpiv:ask-user:answer", { toolCallId: question.toolCallId, ...answer });
+  }
+
+  pi.events.on("rpiv:ask-user:prompt", (payload: any) => {
+    if (!server || !payload?.toolCallId) return;
+    questions.set(payload.toolCallId, payload);
+    background(askPaseo(payload));
+  });
+  pi.events.on("rpiv:ask-user:blocked", (payload: any) => {
+    if (payload?.active !== false || !questions.delete(payload.toolCallId)) return;
+    if (!dialogs.size && !held) return;
+    // Answered in the terminal: Paseo keeps its copy open until someone closes it there.
+    for (const answer of dialogs.values()) answer(undefined);
+    const deny = () => {
+      const agent = findAgent(ctx?.sessionManager.getSessionFile() ?? "");
+      if (client && agent) background(paseo(["permit", "deny", agent.id, `rpiv-question:${payload.toolCallId}`]));
     };
-    // Re-importing a session Paseo already knows creates a duplicate agent,
-    // so check the last known agent for this session file first.
-    const knownAgentId = readAgentMap()[agentMapKey(sessionFile)];
-    if (!knownAgentId) {
-      runImport();
-      return;
+    if (held) afterRelease.push(deny);
+    else deny();
+  });
+  pi.events.on("rpiv:ask-user:answer-result", (payload: any) => {
+    if (payload?.ok === false && payload.code !== "not_found") tell(`手机上的回答没能用上：${payload.reason}`, "warning");
+  });
+
+  // --- /paseo-bridge -------------------------------------------------------------------------------------
+
+  function setShim(on: boolean): string {
+    const config = readJson(PASEO_CONFIG);
+    if (!config) return `读不了 ${PASEO_CONFIG}`;
+    const current = config.agents?.providers?.pi?.command;
+    const ours = Array.isArray(current) && current.some((part) => String(part).endsWith("pi-paseo-shim.js"));
+    if (current && !ours) return `${PASEO_CONFIG} 里已经给 pi 写了别的启动命令，没有动它：${JSON.stringify(current)}`;
+    if (on) {
+      const agents = (config.agents ??= {});
+      const providers = (agents.providers ??= {});
+      providers.pi = { ...providers.pi, command: ["/usr/bin/env", "node", SHIM] };
+    } else if (ours) {
+      delete config.agents.providers.pi.command;
+      if (!Object.keys(config.agents.providers.pi).length) delete config.agents.providers.pi;
+      if (!Object.keys(config.agents.providers).length) delete config.agents.providers;
+      if (!Object.keys(config.agents).length) delete config.agents;
     }
-    runPaseoCli(cli, ["inspect", knownAgentId, "--json", ...hostArgs], (code, output) => {
-      let exists = false;
-      try {
-        if (code === 0) {
-          const jsonStart = output.indexOf("{");
-          const info = jsonStart === -1 ? null : JSON.parse(output.slice(jsonStart));
-          exists = Boolean(info) && info.Archived !== true;
-        }
-      } catch (err) {
-        debugLog(`inspect of known agent failed: ${String(err)}`);
-      }
-      if (!exists) {
-        runImport();
-        return;
-      }
-      // The daemon's provider session for this agent died with the previous
-      // TUI process; reload restarts it so it reattaches to the new pipe.
-      runPaseoCli(cli, ["agent", "reload", knownAgentId, "--json", ...hostArgs], (reloadCode, reloadOutput) => {
-        debugLog(`paseo agent reload exited ${reloadCode}: ${reloadOutput.slice(0, 200)}`);
-        if (reloadCode === 0) {
-          adoptAgent(knownAgentId, true);
-        } else {
-          runImport();
-        }
-      });
-    });
+    writeJson(PASEO_CONFIG, config);
+    return "";
   }
-
-  function connectSession(ctx: ExtensionContext): string {
-    const file = ctx.sessionManager.getSessionFile();
-    if (!file) return "This session is ephemeral (--no-session); nothing to bridge.";
-    if (file !== currentSessionFile) {
-      stopServer();
-      startServer(file);
-    }
-    importAttempted.delete(file);
-    registerWithPaseo(file, ctx.cwd);
-    return "Connecting session to Paseo...";
-  }
-
-  pi.on("session_start", async (_event, ctx) => {
-    latestCtx = ctx;
-    try {
-      const force = ["1", "true", "on"].includes((process.env.PI_PASEO_BRIDGE_FORCE ?? "").toLowerCase());
-      if (ctx.mode !== "tui" && !force) return;
-      if (!isAutoEnabled()) return;
-      connectSession(ctx);
-    } catch (err) {
-      debugLog(`session_start failed: ${String(err)}`);
-    }
-  });
-
-  pi.on("session_shutdown", async () => {
-    stopServer();
-  });
-
-  const forwardEvents = [
-    "agent_start",
-    "turn_start",
-    "message_start",
-    "message_update",
-    "message_end",
-    "tool_execution_start",
-    "tool_execution_update",
-    "tool_execution_end",
-    "agent_end",
-  ] as const;
-  for (const eventName of forwardEvents) {
-    (pi as any).on(eventName, async (event: unknown, ctx: ExtensionContext) => {
-      latestCtx = ctx;
-      send(event);
-    });
-  }
-
-  // Imported terminal sessions have no title in Paseo (the UI falls back to
-  // the branch name), so generate one from the first user message.
-  async function maybeGenerateSessionTitle(ctx: ExtensionContext): Promise<void> {
-    if (titleAttempted || !currentAgentId) return;
-    if (process.env.PI_PASEO_BRIDGE_NO_TITLE) return;
-    const existingName = ctx.sessionManager.getSessionName();
-    if (existingName) {
-      // Session already named (by the user or a previous run) - just make
-      // sure Paseo shows it.
-      titleAttempted = true;
-      const agentId = currentAgentId;
-      paseoSessionRequest(
-        (requestId) => ({ type: "update_agent_request", agentId, name: existingName, requestId }),
-        `title "${existingName}" (existing)`,
-      );
-      void setPaseoWorkspaceTitle(agentId, existingName);
-      return;
-    }
-    const firstMessage = capturedUserEntries(ctx)[0]?.text?.trim();
-    if (!firstMessage) {
-      debugLog("title generation: no user message in session yet");
-      return;
-    }
-    titleAttempted = true;
-    try {
-      const model = ctx.model;
-      if (!model) return;
-      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-      if (!auth.ok) {
-        debugLog(`title generation: no auth: ${auth.error}`);
-        return;
-      }
-      const response = await completeSimple(
-        model,
-        {
-          systemPrompt:
-            "You name coding agent sessions. Given the user's first message, reply with only a short session title: 3 to 8 words, plain text, no quotes, no trailing punctuation.",
-          messages: [
-            { role: "user", content: [{ type: "text", text: firstMessage.slice(0, 4000) }], timestamp: Date.now() } as any,
-          ],
-        },
-        { apiKey: auth.apiKey, headers: auth.headers, env: auth.env, maxTokens: 1024, reasoning: "off" },
-      );
-      let title = readTextContent(response.content).trim().split("\n")[0].trim().replace(/^["']+|["']+$/g, "");
-      if (!title) {
-        debugLog(`title generation: empty response (stopReason=${(response as any).stopReason})`);
-        return;
-      }
-      if (title.length > 80) title = `${title.slice(0, 77)}...`;
-      pi.setSessionName(title);
-      const agentId = currentAgentId;
-      paseoSessionRequest(
-        (requestId) => ({ type: "update_agent_request", agentId, name: title, requestId }),
-        `title "${title}"`,
-      );
-      if (agentId) void setPaseoWorkspaceTitle(agentId, title);
-    } catch (err) {
-      debugLog(`title generation failed: ${String(err)}`);
-    }
-  }
-
-  pi.on("turn_start", async (_event, ctx) => {
-    void maybeGenerateSessionTitle(ctx);
-  });
-
-  pi.on("turn_end", async (event, ctx) => {
-    latestCtx = ctx;
-    send(event);
-    emitEntryCapture(ctx, "turn_end");
-    void maybeGenerateSessionTitle(ctx);
-  });
-
-  pi.on("session_before_compact", async (_event, ctx) => {
-    latestCtx = ctx;
-    isCompacting = true;
-    send({ type: "compaction_start" });
-    return undefined;
-  });
-
-  pi.on("session_compact", async (event: any, ctx) => {
-    latestCtx = ctx;
-    isCompacting = false;
-    send({ type: "compaction_end", ...(event?.entry ? { entry: event.entry } : {}) });
-  });
-
-  pi.on("model_select", async (event, ctx) => {
-    latestCtx = ctx;
-    const modelId = modelToId(event.model);
-    if (modelId === remoteAppliedModel) {
-      remoteAppliedModel = null;
-      return;
-    }
-    pushAgentConfigToPaseo("model", modelId);
-  });
-
-  pi.on("thinking_level_select", async (event, ctx) => {
-    latestCtx = ctx;
-    if (event.level === remoteAppliedThinking) {
-      remoteAppliedThinking = null;
-      return;
-    }
-    pushAgentConfigToPaseo("thinking", event.level ?? null);
-  });
 
   pi.registerCommand("paseo-bridge", {
-    description: "Manage the Paseo bridge: install | uninstall | auto [on|off] | connect | disconnect | status",
-    handler: async (args, ctx) => {
-      const parts = args.trim().split(/\s+/).filter(Boolean);
-      const sub = parts[0] ?? "status";
-      try {
-        switch (sub) {
-          case "install": {
-            const result = installShimIntoPaseoConfig();
-            ctx.ui.notify(result.message, result.ok ? "info" : "error");
-            return;
-          }
-          case "uninstall": {
-            const result = uninstallShimFromPaseoConfig();
-            ctx.ui.notify(result.message, result.ok ? "info" : "error");
-            return;
-          }
-          case "auto": {
-            const value = parts[1]?.toLowerCase();
-            if (value !== "on" && value !== "off") {
-              ctx.ui.notify(`Auto-connect is ${isAutoEnabled() ? "on" : "off"}. Use /paseo-bridge auto on|off to change.`, "info");
-              return;
-            }
-            writeBridgeSettings({ auto: value === "on" });
-            ctx.ui.notify(`Auto-connect ${value}: new TUI sessions will ${value === "on" ? "" : "not "}appear in Paseo automatically.`, "info");
-            return;
-          }
-          case "connect":
-            ctx.ui.notify(connectSession(ctx), "info");
-            return;
-          case "disconnect":
-            if (!server) {
-              ctx.ui.notify("Bridge is not connected.", "info");
-              return;
-            }
-            stopServer();
-            ctx.ui.notify("Bridge disconnected. Use /paseo-bridge connect to reattach.", "info");
-            return;
-          case "status": {
-            let shimInstalled = false;
-            try {
-              shimInstalled = isOurShimCommand(
-                JSON.parse(fs.readFileSync(paseoConfigFile, "utf8"))?.agents?.providers?.pi?.command,
-              );
-            } catch {
-              // unreadable config counts as not installed
-            }
-            const lines = [
-              `shim: ${shimInstalled ? "installed" : "not installed (run /paseo-bridge install)"}`,
-              `auto-connect: ${isAutoEnabled() ? "on" : "off"}`,
-              `session: ${server ? (currentAgentId ? `bridged as Paseo agent ${currentAgentId}` : "bridged (not yet imported)") : "not bridged"}`,
-            ];
-            ctx.ui.notify(`Paseo bridge status\n${lines.join("\n")}`, "info");
-            return;
-          }
-          default:
-            ctx.ui.notify("Usage: /paseo-bridge install | uninstall | auto [on|off] | connect | disconnect | status", "warning");
-        }
-      } catch (err) {
-        ctx.ui.notify(`paseo-bridge: ${err instanceof Error ? err.message : String(err)}`, "error");
+    description: "终端里的对话同步到 Paseo：install | uninstall | auto on|off | sync | status",
+    handler: async (args, context) => {
+      ctx = context;
+      const [action = "status", value] = args.trim().split(/\s+/).filter(Boolean);
+      if (action === "install" || action === "uninstall") {
+        const problem = setShim(action === "install");
+        if (problem) return tell(problem, "error");
+        const { code, output } = await paseo(["reload"]);
+        if (code !== 0) return tell(`设置已经写好，但 Paseo 没有重新读取：${output.trim().slice(0, 200)}`, "warning");
+        tell(action === "install" ? "装好了。退出 pi 再打开，对话就会出现在手机上。" : "已经还原。");
+      } else if (action === "auto" && (value === "on" || value === "off")) {
+        fs.mkdirSync(BRIDGE_DIR, { recursive: true, mode: 0o700 });
+        writeJson(SETTINGS, { ...readJson(SETTINGS), auto: value === "on" });
+        tell(value === "on" ? "新对话会自动出现在手机上。" : "新对话不会自动出现在手机上，要用 /paseo-bridge sync。");
+      } else if (action === "sync") {
+        await sync();
+      } else if (action === "status") {
+        tell([
+          `Paseo 的设置：${installed() ? "已装" : "没装，运行 /paseo-bridge install"}`,
+          `自动出现在手机上：${auto() ? "开" : "关"}`,
+          `这个对话：${client ? "手机能看到，也能发消息" : !server || stopped ? "没有连，要连就用 /paseo-bridge sync" : daemonRuns() ? "在等 Paseo 连过来" : "Paseo 没开，开了会自动连上"}`,
+        ].join("\n"));
+      } else {
+        tell("用法：/paseo-bridge install | uninstall | auto on|off | sync | status", "warning");
       }
     },
   });

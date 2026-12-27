@@ -1,191 +1,141 @@
 #!/usr/bin/env node
-// pi-paseo-shim: configured as Paseo's `pi` provider command. If the session
-// Paseo is resuming has a live TUI process (detected via the bridge pipe the
-// pi-paseo-bridge extension opens), bridge stdio to that pipe. Otherwise spawn
-// the real pi with unchanged argv so Paseo-native behaviour is preserved.
-import net from "node:net";
-import path from "node:path";
-import os from "node:os";
-import fs from "node:fs";
-import crypto from "node:crypto";
+// What Paseo starts instead of `pi`. A session that is open in a terminal is reached through the socket of
+// extension/index.ts; for anything else the real pi runs with the same arguments. When the terminal closes, the
+// next message from Paseo starts the real pi on that session, so the conversation goes on from the phone.
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 
-const CONNECT_TIMEOUT_MS = 500;
 const args = process.argv.slice(2);
+const BRIDGE_DIR = process.env.PI_PASEO_BRIDGE_DIR ?? path.join(os.homedir(), ".pi", "paseo-bridge");
+const at = args.findIndex((arg) => arg === "--session");
+const session = at >= 0 ? args[at + 1] : args.find((arg) => arg.startsWith("--session="))?.slice("--session=".length);
 
-// Keep in sync with extension/index.ts (pipePathForSession).
-function pipePathForSession(sessionFile) {
-  let normalized = path.resolve(sessionFile);
-  if (process.platform === "win32") normalized = normalized.toLowerCase();
-  const hash = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 20);
-  if (process.platform === "win32") return `\\\\.\\pipe\\pi-paseo-bridge-${hash}`;
-  const dir = process.env.XDG_RUNTIME_DIR
-    ? path.join(process.env.XDG_RUNTIME_DIR, "pi-paseo")
-    : path.join(os.homedir(), ".pi", "paseo-bridge");
-  return path.join(dir, `${hash}.sock`);
-}
+const socketPath = session && path.join(BRIDGE_DIR, `${crypto.createHash("sha256").update(path.resolve(session)).digest("hex").slice(0, 20)}.sock`);
 
-function extractSessionArg(argv) {
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--session" && argv[i + 1]) return argv[i + 1];
-    if (argv[i].startsWith("--session=")) return argv[i].slice("--session=".length);
-  }
-  return null;
-}
-
-function tryConnect(pipePath) {
+function connect() {
   return new Promise((resolve) => {
-    const socket = net.connect(pipePath);
-    const fail = () => {
-      socket.destroy();
-      resolve(null);
-    };
-    const timer = setTimeout(fail, CONNECT_TIMEOUT_MS);
-    socket.once("error", () => {
-      clearTimeout(timer);
-      fail();
-    });
-    socket.once("connect", () => {
-      clearTimeout(timer);
-      resolve(socket);
-    });
+    if (!socketPath) return resolve(null);
+    const socket = net.connect(socketPath);
+    const timer = setTimeout(() => (socket.destroy(), resolve(null)), 1000);
+    socket.once("connect", () => (clearTimeout(timer), resolve(socket)));
+    socket.once("error", () => (clearTimeout(timer), resolve(null)));
   });
 }
 
-function writeJsonLine(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
+/** What Paseo asked for when it started this. After a terminal the session file knows better. */
+function withoutChoices() {
+  return args.filter((arg, i) => !/^--(thinking|model)(=|$)/.test(arg) && !/^--(thinking|model)$/.test(args[i - 1] ?? ""));
 }
 
-function sessionIdFromFile(sessionFile) {
-  const base = path.basename(sessionFile, ".jsonl");
-  const idx = base.lastIndexOf("_");
-  const id = idx >= 0 ? base.slice(idx + 1) : "";
-  return /^[0-9a-f-]{16,}$/i.test(id) ? id : null;
-}
-
-function bridge(socket, sessionFile) {
-  socket.setNoDelay?.(true);
-  let tombstone = false;
-  process.stdin.pipe(socket);
-  socket.pipe(process.stdout);
-  process.stdin.on("end", () => {
-    if (tombstone) process.exit(0);
-    else socket.end();
-  });
-  // When the terminal pi dies, stay alive and answer RPC commands with a
-  // helpful error instead of exiting - a dead child would make Paseo show a
-  // bare "Pi RPC session is closed" with no way forward.
-  const enterTombstone = () => {
-    if (tombstone) return;
-    tombstone = true;
-    const resumeRef = sessionIdFromFile(sessionFile) ?? sessionFile;
-    const message = `The terminal pi session has ended. Resume it from the project directory with: pi --session ${resumeRef} - or use Fork in Paseo to continue from this conversation in a new session.`;
-    process.stdin.unpipe(socket);
-    // Fails any in-flight turn: Paseo treats process_exit as a fatal runtime event.
-    writeJsonLine({ type: "process_exit", error: message });
-    let buffer = "";
-    process.stdin.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      for (;;) {
-        const newline = buffer.indexOf("\n");
-        if (newline === -1) break;
-        const line = buffer.slice(0, newline).replace(/\r$/, "");
-        buffer = buffer.slice(newline + 1);
-        if (!line.trim()) continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (parsed && typeof parsed === "object" && parsed.id) {
-          writeJsonLine({
-            type: "response",
-            id: parsed.id,
-            command: typeof parsed.type === "string" ? parsed.type : "unknown",
-            success: false,
-            error: message,
-          });
-        }
-      }
-    });
-    process.stdin.resume();
-  };
-  socket.on("close", enterTombstone);
-  socket.on("error", enterTombstone);
-}
-
-function resolveRealPi() {
-  const override = process.env.PI_REAL_BIN;
-  if (override) {
-    if (override.endsWith(".js") || override.endsWith(".mjs") || override.endsWith(".cjs")) {
-      return { command: process.execPath, prefix: [override] };
-    }
-    return { command: override, prefix: [] };
-  }
-  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
-  const names = process.platform === "win32" ? ["pi.cmd", "pi.bat", "pi.exe", "pi"] : ["pi"];
-  for (const dir of pathDirs) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      let stat;
-      try {
-        stat = fs.statSync(candidate);
-      } catch {
-        continue;
-      }
-      if (!stat.isFile()) continue;
-      // npm-style launcher (.cmd or extensionless sh script): spawn the JS
-      // entry directly with node, since Node refuses to spawn .cmd files
-      // without a shell and shell quoting is unsafe.
-      const npmEntry = path.join(dir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
-      if (fs.existsSync(npmEntry) && !candidate.endsWith(".exe")) {
-        return { command: process.execPath, prefix: [npmEntry] };
-      }
-      if (process.platform === "win32" && !candidate.endsWith(".exe")) continue;
-      return { command: candidate, prefix: [] };
-    }
-  }
-  return null;
-}
-
-function passthrough() {
-  const real = resolveRealPi();
-  if (!real) {
-    process.stderr.write(
-      "pi-paseo-shim: could not locate the real pi binary. Set PI_REAL_BIN to the pi executable or its cli.js.\n",
-    );
-    process.exit(1);
-  }
-  const child = spawn(real.command, [...real.prefix, ...args], { stdio: "inherit" });
-  child.on("error", (err) => {
-    process.stderr.write(`pi-paseo-shim: failed to spawn real pi: ${err.message}\n`);
+function startPi(stdio, piArgs) {
+  const child = spawn(process.env.PI_REAL_BIN ?? "pi", piArgs, { stdio });
+  child.on("error", (error) => {
+    process.stderr.write(`pi-paseo-shim: ${error.message}\n`);
     process.exit(1);
   });
-  child.on("exit", (code, signal) => {
-    process.exit(signal ? 1 : (code ?? 1));
+  child.on("exit", (code, signal) => process.exit(signal ? 1 : (code ?? 1)));
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+  return child;
+}
+
+/** Calls onLine for each whole line; both sides speak one JSON object per line. */
+function lines(stream, onLine) {
+  let buffer = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk) => {
+    buffer += chunk;
+    const parts = buffer.split("\n");
+    buffer = parts.pop();
+    for (const line of parts) if (line.trim()) onLine(line);
   });
 }
 
-async function main() {
-  const sessionFile = extractSessionArg(args);
-  if (sessionFile) {
-    const pipePath = pipePathForSession(sessionFile);
-    const socket = await tryConnect(pipePath);
-    if (socket) {
-      bridge(socket, sessionFile);
-      return;
-    }
-    if (process.platform !== "win32") {
-      // A socket file that refuses connections is stale from a crash.
-      try {
-        fs.unlinkSync(pipePath);
-      } catch {
-        // absent or not ours - nothing to clean
-      }
-    }
+function parse(line) {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
   }
-  passthrough();
 }
 
-main();
+const first = await connect();
+if (!first) startPi("inherit", args);
+else {
+  const out = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+  let target = null; // where Paseo's lines go: the terminal's socket, or the stdin of a real pi
+  const waiting = new Map(); // commands the terminal has not answered
+  let terminal = false; // the target is the terminal's socket
+  let running = false;
+  let lastState = null; // the terminal's last answer to get_state
+  let reloading = false; // the terminal's pi said it is only loading its plugins again
+  let back = null; // waiting for it
+
+  async function untilBack() {
+    for (const end = Date.now() + 20_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 100))) {
+      const socket = await connect();
+      if (!socket) continue;
+      return use(socket, "again");
+    }
+  }
+
+  function use(socket, event = "hello") {
+    target = socket;
+    terminal = true;
+    socket.write(`${JSON.stringify({ type: "paseo_bridge", event })}\n`); // the terminal listens to nobody else
+    lines(socket, (line) => {
+      const message = parse(line);
+      if (!message) return;
+      if (message.type === "paseo_bridge") return void (reloading = true);
+      if (message.type === "response") {
+        waiting.delete(message.id);
+        if (message.command === "get_state" && message.success && !message.data.sessionFile?.endsWith(".history")) lastState = message.data;
+        if (message.command === "prompt" && message.data?.agentInvoked) running = true;
+      }
+      if (message.type === "agent_start") running = true;
+      if (message.type === "agent_end") running = false;
+      process.stdout.write(`${line}\n`);
+    });
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      target = null;
+      for (const [id, command] of waiting) out({ type: "response", id, command, success: false, error: "终端里的 pi 关掉了" });
+      waiting.clear();
+      if (running) out({ type: "agent_end", messages: [] });
+      running = false;
+      if (reloading) back = untilBack().then(() => (back = null));
+      reloading = false;
+    });
+  }
+  use(first);
+
+  let queue = Promise.resolve();
+  lines(process.stdin, (line) => {
+    queue = queue.then(async () => {
+      const message = parse(line);
+      if (!message) return;
+      if (!target) await back;
+      if (!target) {
+        // Paseo looking at the session is no reason to load a pi.
+        if (message.type === "get_state" && lastState) {
+          return out({ type: "response", id: message.id, command: message.type, success: true, data: { ...lastState, isStreaming: false, isCompacting: false, pendingMessageCount: 0 } });
+        }
+        if (message.type === "get_session_stats" || message.type === "extension_ui_response") {
+          if (message.type === "get_session_stats") out({ type: "response", id: message.id, command: message.type, success: false, error: "终端里的 pi 关掉了" });
+          return;
+        }
+        const again = await connect(); // the session is open in a terminal again
+        if (again) use(again);
+        else {
+          target = startPi(["pipe", "inherit", "inherit"], withoutChoices()).stdin;
+          terminal = false;
+        }
+      }
+      if (terminal && message.id !== undefined && message.type !== "extension_ui_response") waiting.set(message.id, message.type);
+      target.write(`${line}\n`);
+    });
+  });
+  process.stdin.on("end", () => queue.then(() => (terminal || !target ? process.exit(0) : target.end())));
+}
