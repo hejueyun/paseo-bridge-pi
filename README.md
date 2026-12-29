@@ -9,6 +9,7 @@
 - 能用在 Paseo 0.22 上，Paseo 设了密码也行
 - 模型的提问（[ask-user-question](https://www.npmjs.com/package/@juicesharp/rpiv-ask-user-question)）两边一起弹出来，谁先答算谁的
 - Paseo 重启或断线后自己接回来，中间说的话会补上；补不上时会提醒，`/paseo-bridge sync` 一步补全
+- 模型连不上时，pi 会自己重试几次；重试期间手机不报错，最后还是不行才报一次
 - 不再另外调用模型给对话起标题
 - 有一套自动测试
 

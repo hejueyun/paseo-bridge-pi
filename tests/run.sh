@@ -7,7 +7,7 @@
 # KEEP=1 leaves the folders with the logs.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-GROUPS_=(终端开始 手机开始 断线 补上 接入 消息 回退 审查)
+GROUPS_=(终端开始 手机开始 断线 补上 接入 消息 回退 审查 连不上)
 MINE=; [ "${1:-}" = --mine ] && { MINE=--mine; shift; }
 if [ $# = 0 ]; then
   OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
@@ -56,7 +56,7 @@ if mine == "--mine":
         path = {"npm": home + "/npm/node_modules/" + name, "git": home + "/git/" + name}.get(kind, os.path.normpath(os.path.join(home, source)))
         if path not in packages and os.path.basename(path) != "paseo-bridge-pi": packages.append(path)   # the one under test is there already
     os.symlink(home + "/extensions", agent + "/extensions")
-json.dump({"defaultProvider": "fake", "defaultModel": "fake", "defaultThinkingLevel": "high", "lastChangelogVersion": "999.0.0", "compaction": {"keepRecentTokens": 5},
+json.dump({"defaultProvider": "fake", "defaultModel": "fake", "defaultThinkingLevel": "high", "lastChangelogVersion": "999.0.0", "compaction": {"keepRecentTokens": 5}, "retry": {"baseDelayMs": 1000},
            "packages": packages, "extensions": [w + "/slow.ts"]}, open(agent + "/settings.json", "w"))
 PY
 stopped() { paseo daemon stop --home "$W/paseo" >/dev/null; }
@@ -197,6 +197,19 @@ review() {   # /review in terminal $1, in a branch of its own
 choose() {   # moves to the line $2 of the menu in terminal $1
   for _ in 1 2 3 4; do scr "$1" | grep -qE "(→|❯|>) *$2" && break; tm send-keys -t "=$1:" Down; sleep .3; done; tm send-keys -t "=$1:" Enter; sleep 1
 }
+连不上() {   # pi tries again three times, after 1, 2 and 4 s
+  A=$(new a "one"); sleep 1
+  type_ a "DOWN2 x"; ok "重试后连上了，手机不报错" "shows $A 'ECHO DOWN2 x' 80 && until_ '[ \$(state $A) = idle ]' 20 && [ \$(alarms) = 0 ]"
+  type_ a "DOWN stop"; until_ "[ \$(grep -c '\"last\":.*user: DOWN stop' $LOG) = 3 ]"; sleep 1; tm send-keys -t =a: Escape
+  ok "重试时在终端按停止，手机不报错" "until_ '[ \$(state $A) = idle ]' 20 && sleep 2 && [ \$(alarms) = 0 ]"
+  phone "$A" "DOWN phone" --no-wait; until_ "[ \$(grep -c '\"last\":.*user: DOWN phone' $LOG) = 3 ]"; sleep 1; paseo stop "$A" >/dev/null
+  ok "重试时在手机停止，手机不报错" "until_ '[ \$(state $A) = idle ]' 20 && sleep 2 && [ \$(alarms) = 0 ]"
+  N=$(alarms); type_ a "FAIL once"; until_ '[ $(alarms) -gt $N ]' 40; sleep 2; ONE=$(($(alarms) - N)); N=$(alarms)   # what one alert leaves in the log
+  type_ a "DOWN y"; until_ "[ \$(grep -c '\"last\":.*user: DOWN y' $LOG) = 4 ]" 80; sleep 3
+  ok "一直连不上，手机只报一次" "[ \$(alarms) = $((N + ONE)) ] || { echo \"$N + $ONE -> \$(alarms)\"; false; }"
+  type_ a "after"; ok "之后照常" "shows $A 'ECHO after' && [ \$(forks $A) = 0 ]"
+}
+
 审查() {   # pi-review goes to a branch of its own and comes back
   [ -d ~/.pi/agent/git/github.com/earendil-works/pi-review ] || { echo "  跳过  没装 pi-review"; return; }
   git -C "$W/a" init -q; mkdir -p "$W/a/src"; echo x > "$W/a/src/x"

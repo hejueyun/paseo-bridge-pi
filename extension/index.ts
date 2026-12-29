@@ -30,11 +30,11 @@ const CAPTURE = "PASEO_ENTRY_CAPTURE";
 const SUBMITTED = "PASEO_SUBMITTED_USER_ENTRY";
 const COMMAND_RESULT = "PASEO_COMMAND_RESULT";
 
-// What Paseo reads of a running session. agent_settled is not among them: an extension's agent_end carries no
-// willRetry, and Paseo then ends the turn at agent_end.
+// What Paseo reads of a running session. An extension's agent_end carries no willRetry, and Paseo then ends the turn
+// at agent_end. So one with an error waits here for agent_settled: pi may be about to try again.
 const FORWARDED = [
   "agent_start", "turn_start", "message_start", "message_update", "message_end",
-  "tool_execution_start", "tool_execution_update", "tool_execution_end", "turn_end", "agent_end",
+  "tool_execution_start", "tool_execution_update", "tool_execution_end", "turn_end", "agent_end", "agent_settled",
 ] as const;
 
 function log(message: string): void {
@@ -201,6 +201,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
 
   // The answer in progress, for a Paseo that joins in the middle of it.
   let running = false;
+  let failure: any = null; // the agent_end of a failed attempt, until pi gives up
   let responseId: string | undefined;
   const written = new Map<number, { type: "text" | "thinking"; text: string }>();
   let ended: unknown; // the assistant message in `written`, once it is complete
@@ -560,7 +561,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
     server?.close();
     if (timer) clearInterval(timer);
     if (socketPath) for (const file of [socketPath, `${socketPath}.history`]) fs.rmSync(file, { force: true });
-    client = server = socketPath = timer = ctx = held = missed = starting = null;
+    client = server = socketPath = timer = ctx = held = missed = starting = failure = null;
     title = undefined;
     cutting = running = linking = known = stopped = asked = false;
     questions.clear();
@@ -751,6 +752,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
       const assistant = event.message?.role === "assistant";
       if (name === "agent_start") {
         running = true;
+        failure = null;
         starting?.(true);
       }
       if (name === "agent_end") running = false;
@@ -773,7 +775,17 @@ export default function paseoBridge(pi: ExtensionAPI) {
       if (name === "message_end" && event.message?.role === "user") submitted.push(event.message);
       if (name === "tool_execution_start") tools.set(event.toolCallId, [event]);
       if (name === "tool_execution_end") tools.get(event.toolCallId)?.push(event);
-      emit(slim(event));
+      const slimmed = slim(event);
+      if (name === "agent_end" && slimmed.messages[0]?.errorMessage) failure = slimmed;
+      else if (name !== "agent_settled") emit(slimmed);
+      else if (failure) {
+        // Stopped by hand while waiting to try again: nothing to alert the phone about. Escape then does not count as
+        // aborted, but pi has already taken the failed attempt out of the context, which it does only to go on.
+        const last: any = ctx.sessionManager.getLeafEntry();
+        const goingOn = last?.type === "context_edit" && !failure.compactFailed;
+        emit(event.aborted || goingOn ? { type: "agent_end", messages: [] } : failure);
+        failure = null;
+      }
       if (name === "turn_end") {
         sendSubmitted();
         captureEntries("turn_end");
@@ -792,6 +804,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
   });
   pi.on("session_compact_failed", async () => {
     compacting = false;
+    if (failure) failure.compactFailed = true; // the way out of a full context: it does end here
     emit({ type: "compaction_end" });
   });
   let reviewing = false; // this jump begins a /review: nothing is left behind
