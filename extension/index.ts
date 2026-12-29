@@ -194,6 +194,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
   let known = false; // Paseo has had this session open since the terminal opened it
   let stopped = false; // used elsewhere, or archived or deleted in Paseo: leave it alone until /paseo-bridge sync
   let asked = false; // /paseo-bridge sync
+  let behind = false; // the phone shows something else than the terminal: sync as soon as nobody is busy
   let complained = false;
   let failures = 0;
   let retryAt = 0;
@@ -563,7 +564,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
     if (socketPath) for (const file of [socketPath, `${socketPath}.history`]) fs.rmSync(file, { force: true });
     client = server = socketPath = timer = ctx = held = missed = starting = failure = null;
     title = undefined;
-    cutting = running = linking = known = stopped = asked = false;
+    cutting = running = linking = known = stopped = asked = behind = false;
     questions.clear();
   }
 
@@ -623,19 +624,22 @@ export default function paseoBridge(pi: ExtensionAPI) {
     // when pi has put a template or skill in its place.
     const there = JSON.parse(output).items.filter((item: any) => item.type === "user_message");
     if (there.some((item: any) => item.messageId === last.id) || there.slice(-3).some((item: any) => item.text === last.text || item.text.startsWith("/"))) return;
-    warn("手机上缺了这个对话的几句，输入 /paseo-bridge sync 补全");
+    behind = true;
   }
 
-  /**
-   * What the phone shows for a place in the session. /review (pi-review) works in a branch of its own that starts
-   * at the beginning, and notes where /end-review returns to: the phone keeps the conversation, with the review below.
-   */
+  /** Where /end-review returns to, during a /review (pi-review): that is a branch of its own from the beginning. */
+  function reviewFrom(branch: any[]): string | undefined {
+    const review = branch.findLast((entry) => entry.type === "custom" && entry.customType === "review-session")?.data;
+    return review?.active ? review.originId : undefined;
+  }
+
+  /** What the phone shows for a place in the session. During a review it keeps the conversation, with the review below. */
   function shown(leaf: string | null): any[] {
     if (!leaf) return [];
     const session = ctx!.sessionManager;
     const branch: any[] = session.getBranch(leaf);
-    const review = branch.findLast((entry) => entry.type === "custom" && entry.customType === "review-session")?.data;
-    const origin: any[] = review?.active && review.originId ? session.getBranch(review.originId) : [];
+    const from = reviewFrom(branch);
+    const origin: any[] = from ? session.getBranch(from) : [];
     return [...origin, ...branch.filter((entry) => !origin.some((other) => other.id === entry.id))];
   }
 
@@ -644,15 +648,14 @@ export default function paseoBridge(pi: ExtensionAPI) {
     const session = ctx!.sessionManager;
     const agent = findAgent(session.getSessionFile() ?? "");
     const here = server;
-    if (!here || !agent) return;
+    if (!here || !agent || behind) return;
     const before = shown(oldLeaf);
     const after = shown(session.getLeafId());
     const without = (entries: any[], others: any[]) => entries.filter((entry) => entry.type === "message" && !others.some((other) => other.id === entry.id));
     const [gone, back] = [without(before, after), without(after, before)];
     if (!gone.length && !back.length) return;
-    const behind = () => warn("手机上和这里不一样了，输入 /paseo-bridge sync 重新同步");
     // Paseo can only drop the end, from a user message on.
-    if (back.length || gone[0].message.role !== "user" || !client || held || running || cutting) return behind();
+    if (back.length || gone[0].message.role !== "user" || !client || held || running || cutting) return void (behind = true);
     // Paseo must not hear of a new answer meanwhile: it would stop it for this.
     startMissing();
     held = missed;
@@ -671,7 +674,10 @@ export default function paseoBridge(pi: ExtensionAPI) {
       if (server === here) {
         cutting = false;
         release();
-        if (!done) behind();
+        if (!done) {
+          log("cut failed");
+          behind = true;
+        }
       }
     }
   }
@@ -694,6 +700,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
     const old = findAgents(file);
     if (old.some((agent) => agent.running) && !known) return tell("手机上这个对话还在回复，等它停下再运行一次。", "warning");
     linking = true; // the timer keeps out
+    behind = false;
     tell("正在同步…");
     for (const { id } of old) {
       const result = await paseo(["delete", id, "--json"]);
@@ -714,6 +721,17 @@ export default function paseoBridge(pi: ExtensionAPI) {
     tell("同步好了，手机上是完整的对话。手机上原来开着的那一页要退出来重新点进去。");
   }
 
+  /** Paseo could not follow: sync by itself, between two answers. */
+  async function catchUp(): Promise<void> {
+    if (!behind || !client || stopped || linking || cutting || running || !ctx!.isIdle() || !daemonRuns()) return;
+    // During a review Paseo would import that alone, and lack the conversation when it ends.
+    if (reviewFrom(ctx!.sessionManager.getBranch())) return;
+    const file = ctx!.sessionManager.getSessionFile() ?? "";
+    const [here, before] = [server, findAgent(file)?.id];
+    await sync();
+    if (server === here && before && findAgent(file)?.id === before) warn("手机上和这里不一样了，输入 /paseo-bridge sync 重新同步");
+  }
+
   function retry(): void {
     if (client || Date.now() < retryAt || ((known || complained) && !daemonRuns())) return;
     background(link());
@@ -728,7 +746,7 @@ export default function paseoBridge(pi: ExtensionAPI) {
     if (server || !file || !(await listen(file))) return;
     if (findAgent(file)) startMissing();
     lastBefore = ctx!.sessionManager.getBranch().filter((entry: any) => entry.type === "message" && entry.message.role === "user").map(userEntry).at(-1);
-    timer = setInterval(retry, 3000);
+    timer = setInterval(() => (retry(), background(catchUp())), 3000);
     timer.unref();
   }
 

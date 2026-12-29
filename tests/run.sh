@@ -76,11 +76,12 @@ forks() { python3 -c 'import json,sys; p=[e["parentId"] for e in map(json.loads,
 phone() { timeout 30 paseo send "$@" >/dev/null 2>&1; }
 asked() { until_ "[ \"\$(paseo permit ls -q | wc -l)\" = 1 ]"; }
 heard() { until_ "grep -q '$1' $LOG" "${2:-60}"; }
-shows() { until_ "paseo logs $1 | grep -q '$2'" "${3:-60}"; }
+shows() { until_ "paseo logs $1 2>/dev/null | grep -q '$2'" "${3:-60}"; }
 words() { paseo logs "$1" | grep -o '\bw[0-9]\+\b' | tr '\n' ' '; }   # of the SLOW answers, in the order the phone has them
 upto() { seq -f 'w%g' 0 "$1" | tr '\n' ' '; }
 real() { wc -l < "$W/real.log"; }   # how often a pi without a terminal was started
-times() { paseo logs "$1" | grep -o "$2" | wc -l; }
+anew() { local now; now=$(agent a); [ -n "$now" ] && [ "$now" != "$1" ]; }   # synced: Paseo has the session of terminal a under a new id
+times() { paseo logs "$1" 2>/dev/null | grep -o "$2" | wc -l; }
 alarms() { grep -c '"reason":"error"\|turn_failed' "$W/paseo/daemon.log"; }   # what the phone gets an error alert for
 new() { term "$1" "" "$1" "${3:-}"; type_ "$1" "$2"; until_ "[ -n \"\$(agent $1)\" ]"; agent "$1"; }
 
@@ -173,12 +174,14 @@ back_to() {   # /tree in terminal $1, two entries up; $2: summary
   type_ a "/paseo-bridge sync"; until_ "scr a | grep -q 同步好了"; A=$(agent a); ok "退回后直接 sync，退掉的不会回来" "shows $A 'ECHO branch' && [ \$(times $A three) = 0 ]"
   stopped; type_ a "gap 2"; heard "gap 2"; daemon; ok "退回过的对话，断线时说的也补上" "shows $A 'ECHO gap 2' && [ \$(times $A 'ECHO gap 2') = 1 ]"
   if [ -z "$MINE" ]; then
-    back_to a summary; phone "$A" "in between"; ok "/tree 写总结时手机发的消息不丢" "heard 'in between' && shows $A 'ECHO in between' && until_ '[ \$(state $A) = idle ]' 20"
+    back_to a summary; phone "$A" "in between"; ok "/tree 写总结时手机发的消息不丢" "heard 'in between' && until_ 'paseo logs \$(agent a) 2>/dev/null | grep -q \"ECHO in between\"' && sleep 6 && [ \$(times \$(agent a) 'ECHO in between') = 1 ] && until_ '[ \$(state \$(agent a)) = idle ]' 20 && ! scr a | grep -q '⚠'"
   fi
-  stopped; back_to a; ok "Paseo 没开时退回，会提醒手机没跟上" "until_ 'scr a | grep -q 和这里不一样了' 20"
+  A=$(agent a); type_ a "gone later"; shows "$A" "ECHO gone later"; stopped; back_to a; tm send-keys -t =a: C-u; daemon
+  ok "Paseo 没开时退回，开了以后自己同步" "until_ 'anew $A' 60 && [ \$(times \$(agent a) 'gone later') = 0 ] && ! scr a | grep -q '⚠'"
+  A=$(agent a); type_ a "gone too"; shows "$A" "ECHO gone too"; stopped; back_to a; tm send-keys -t =a: C-u
   type_ a "unseen"; heard "unseen"; sleep 1; tm kill-session -t =a; sleep 1; daemon; term a "-c"
-  ok "补不上的时候会提醒" "until_ 'scr a | grep -q 手机上缺了' 40"
-  paseo agent update "$A" --name "my title" >/dev/null; type_ a "/paseo-bridge sync"; until_ "scr a | grep -q 同步好了"; B=$(agent a)
+  ok "补不上的时候自己同步，不提醒" "until_ 'anew $A' 60 && shows \$(agent a) 'ECHO unseen' && ! scr a | grep -q '⚠'"; A=$(agent a)
+  paseo agent update "$A" --name "my title" >/dev/null; type_ a "/paseo-bridge sync"; until_ "anew $A"; sleep 1; B=$(agent a)
   ok "/paseo-bridge sync 一步补全，名字不变，提醒消失" "[ -n '$B' ] && [ '$B' != '$A' ] && shows $B 'ECHO unseen' && [ \$(times $B 'ECHO unseen') = 1 ] && paseo ls --json | grep -q 'my title' && ! scr a | grep -q 手机上缺了"
   type_ a "after sync"; phone "$B" "phone after sync"; ok "sync 以后两边照常" "shows $B 'ECHO after sync' && shows $B 'ECHO phone after sync' && [ \$(times $B 'ECHO after sync') = 1 ] && [ \$(real) = 0 ]"
   paseo agent archive "$B" --force >/dev/null 2>&1; sleep 5; type_ a "archived"; heard archived; sleep 1; type_ a "/paseo-bridge sync"; ok "归档了的，sync 也能放回手机" "until_ '[ -n \"\$(agent a)\" ]' && shows \$(agent a) 'ECHO archived'"
@@ -222,6 +225,12 @@ choose() {   # moves to the line $2 of the menu in terminal $1
   type_ a "/end-review"; until_ "scr a | grep -q 'Return only'"; choose a "Return and summarize"
   ok "审查中途重开过终端，带总结回来也一样" "until_ '[ \$(times $A reopened) = 0 ]' 40 && [ \$(times $A 'ECHO # Review') = 0 ] && [ \$(times $A 'ECHO after') = 1 ] && ! scr a | grep -q '⚠'"
   tm send-keys -t =a: C-u; back_to a; ok "之后 /tree 退回照常" "until_ '[ \$(times $A \"ECHO after\") = 0 ]' 20 && [ \$(times $A 'ECHO two') = 1 ] && ! scr a | grep -q '⚠'"
+  tm send-keys -t =a: C-u; review a; shows "$A" "ECHO # Review"; type_ a "/end-review"; until_ "scr a | grep -q 'Return only'"; choose a "Return and fix"
+  ok "回来接着修，手机上只去掉审查" "shows $A 'ECHO Use the latest' && [ \$(times $A 'ECHO # Review') = 0 ] && [ \$(times $A 'ECHO two') = 1 ] && ! scr a | grep -q '⚠'"
+  type_ a "left over"; shows "$A" "ECHO left over"; stopped; sleep 1; back_to a; tm send-keys -t =a: C-u; daemon   # the phone keeps what the terminal went back from
+  until_ "[ -n \"\$(agent a)\" ]"; review a; until_ "scr a | grep -q 'ECHO # Review'"; sleep 1; type_ a "/end-review"; until_ "scr a | grep -q 'Return only'"; choose a "Return only"
+  ok "手机上留着旧内容，自己重新同步" "until_ 'paseo logs \$(agent a) | grep -q \"ECHO two\" && ! paseo logs \$(agent a) | grep -qE \"left over|# Review\"' 80; sleep 5; ! scr a | grep -q '⚠' && [ \$(grep -c 'paseo delete' $W/bridge/debug.log) = 1 ]"
+  A=$(agent a); type_ a "at the end"; ok "同步以后照常" "shows $A 'User. at the end' && [ \$(times $A 'at the end') -le 2 ] && [ \$(real) = 0 ]"
   [ -n "${KEEP:-}" ] && { scr a; paseo logs "$A"; }; ok "没有另开 pi" "[ \$(real) = 0 ]"
 }
 
