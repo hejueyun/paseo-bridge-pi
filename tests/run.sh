@@ -7,7 +7,7 @@
 # KEEP=1 leaves the folders with the logs.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-GROUPS_=(终端开始 手机开始 断线 补上 接入 消息 回退)
+GROUPS_=(终端开始 手机开始 断线 补上 接入 消息 回退 审查)
 MINE=; [ "${1:-}" = --mine ] && { MINE=--mine; shift; }
 if [ $# = 0 ]; then
   OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
@@ -47,6 +47,8 @@ python3 - "$REPO" "$W" "$MINE" <<'PY'
 import json, os, sys
 repo, w, mine = sys.argv[1:]; agent = w + "/agent"; home = os.path.expanduser("~/.pi/agent")
 packages = [repo, home + "/npm/node_modules/@juicesharp/rpiv-ask-user-question"]
+review = home + "/git/github.com/earendil-works/pi-review"
+if os.path.isdir(review): packages.append(review)
 if mine == "--mine":
     for source in json.load(open(home + "/settings.json"))["packages"]:
         source = source if isinstance(source, str) else source["source"]
@@ -166,14 +168,14 @@ back_to() {   # /tree in terminal $1, two entries up; $2: summary
 
 回退() {
   A=$(new a "one"); type_ a "two"; shows "$A" "ECHO two"; back_to a; type_ a "branch"; ok "/tree 退回，手机跟着退，马上说的话也不丢" "shows $A 'ECHO branch' && [ \$(times $A two) = 0 ] && [ \$(times $A 'ECHO one') = 1 ] && [ \$(times $A 'ECHO branch') = 1 ]"
-  phone "$A" "from phone"; back_to a; ok "手机发的话也能退掉" "until_ '[ \$(times $A \"from phone\") = 0 ]' 20 && [ \$(times $A 'ECHO branch') = 1 ] && ! scr a | grep -q 没有跟着"; sleep 1
-  type_ a "three"; shows "$A" "ECHO three"; phone "$A" "/paseo-bridge auto on"; back_to a; ok "手机发过插件命令，也能跟着退" "until_ '[ \$(times $A three) = 0 ]' 20 && [ \$(times $A 'ECHO branch') = 1 ] && ! scr a | grep -q 没有跟着"
+  phone "$A" "from phone"; back_to a; ok "手机发的话也能退掉" "until_ '[ \$(times $A \"from phone\") = 0 ]' 20 && [ \$(times $A 'ECHO branch') = 1 ] && ! scr a | grep -q 和这里不一样"; sleep 1
+  type_ a "three"; shows "$A" "ECHO three"; phone "$A" "/paseo-bridge auto on"; back_to a; ok "手机发过插件命令，也能跟着退" "until_ '[ \$(times $A three) = 0 ]' 20 && [ \$(times $A 'ECHO branch') = 1 ] && ! scr a | grep -q 和这里不一样"
   type_ a "/paseo-bridge sync"; until_ "scr a | grep -q 同步好了"; A=$(agent a); ok "退回后直接 sync，退掉的不会回来" "shows $A 'ECHO branch' && [ \$(times $A three) = 0 ]"
   stopped; type_ a "gap 2"; heard "gap 2"; daemon; ok "退回过的对话，断线时说的也补上" "shows $A 'ECHO gap 2' && [ \$(times $A 'ECHO gap 2') = 1 ]"
   if [ -z "$MINE" ]; then
     back_to a summary; phone "$A" "in between"; ok "/tree 写总结时手机发的消息不丢" "heard 'in between' && shows $A 'ECHO in between' && until_ '[ \$(state $A) = idle ]' 20"
   fi
-  stopped; back_to a; ok "Paseo 没开时退回，会提醒手机没跟上" "until_ 'scr a | grep -q 没有跟着退回' 20"
+  stopped; back_to a; ok "Paseo 没开时退回，会提醒手机没跟上" "until_ 'scr a | grep -q 和这里不一样了' 20"
   type_ a "unseen"; heard "unseen"; sleep 1; tm kill-session -t =a; sleep 1; daemon; term a "-c"
   ok "补不上的时候会提醒" "until_ 'scr a | grep -q 手机上缺了' 40"
   paseo agent update "$A" --name "my title" >/dev/null; type_ a "/paseo-bridge sync"; until_ "scr a | grep -q 同步好了"; B=$(agent a)
@@ -187,6 +189,27 @@ back_to() {   # /tree in terminal $1, two entries up; $2: summary
   ok "退回后关掉终端，手机接着的是退回后的对话" "grep -q '\"said\":\"only phone > goes on\"' $LOG && shows $D 'ECHO goes on'"
   N=$(ls "$W"/bridge/*.sock | wc -l); phone "$D" "/paseo-bridge sync"; sleep 5; ok "没开终端时从手机 sync，不占住对话" "[ \$(ls $W/bridge/*.sock | wc -l) = $N ] && [ \$(agent d) = $D ]"
   type_ a "SLOW16 busy"; heard "SLOW16 busy"; C=$(agent a); type_ a "/paseo-bridge sync"; ok "模型在回答时 sync 不打断" "until_ 'scr a | grep -q 模型还在忙' && shows $C w15 && [ \"\$(agent a)\" = $C ]"
+}
+
+review() {   # /review in terminal $1, in a branch of its own
+  type_ "$1" "/review folder src"; until_ "scr $1 | grep -q 'Empty branch'"; tm send-keys -t "=$1:" Home; choose "$1" "Empty branch"
+}
+choose() {   # moves to the line $2 of the menu in terminal $1
+  for _ in 1 2 3 4; do scr "$1" | grep -qE "(→|❯|>) *$2" && break; tm send-keys -t "=$1:" Down; sleep .3; done; tm send-keys -t "=$1:" Enter; sleep 1
+}
+审查() {   # pi-review goes to a branch of its own and comes back
+  [ -d ~/.pi/agent/git/github.com/earendil-works/pi-review ] || { echo "  跳过  没装 pi-review"; return; }
+  git -C "$W/a" init -q; mkdir -p "$W/a/src"; echo x > "$W/a/src/x"
+  A=$(new a "one"); type_ a "two"; shows "$A" "ECHO two"; review a
+  ok "/review 时原来的对话还在手机上" "shows $A 'ECHO # Review' && [ \$(times $A 'ECHO one') = 1 ] && [ \$(times $A 'ECHO two') = 1 ]"
+  type_ a "RXIN"; shows "$A" "ECHO RXIN"; type_ a "/end-review"; until_ "scr a | grep -q 'Return only'"; choose a "Return only"
+  ok "/end-review 回来，手机上只去掉审查" "until_ '[ \$(times $A RXIN) = 0 ]' 20 && [ \$(times $A 'ECHO # Review') = 0 ] && [ \$(times $A 'ECHO one') = 1 ] && [ \$(times $A 'ECHO two') = 1 ]"
+  type_ a "after"; ok "接着聊，没有提醒" "shows $A 'ECHO after' && [ \$(times $A 'ECHO after') = 1 ] && ! scr a | grep -q '⚠'"
+  review a; shows "$A" "ECHO # Review"; tm kill-session -t =a; sleep 1; term a "-c"; until_ "[ \$(state $A) = idle ]"; sleep 3; type_ a "reopened"; shows "$A" "ECHO reopened"
+  type_ a "/end-review"; until_ "scr a | grep -q 'Return only'"; choose a "Return and summarize"
+  ok "审查中途重开过终端，带总结回来也一样" "until_ '[ \$(times $A reopened) = 0 ]' 40 && [ \$(times $A 'ECHO # Review') = 0 ] && [ \$(times $A 'ECHO after') = 1 ] && ! scr a | grep -q '⚠'"
+  tm send-keys -t =a: C-u; back_to a; ok "之后 /tree 退回照常" "until_ '[ \$(times $A \"ECHO after\") = 0 ]' 20 && [ \$(times $A 'ECHO two') = 1 ] && ! scr a | grep -q '⚠'"
+  [ -n "${KEEP:-}" ] && { scr a; paseo logs "$A"; }; ok "没有另开 pi" "[ \$(real) = 0 ]"
 }
 
 接入() {

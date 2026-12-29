@@ -30,7 +30,7 @@ pi install git:github.com/hejueyun/paseo-bridge-pi
 
 Paseo 重启，或者对话闲置一小时被它断开，几秒后会自己接回来，中间在终端里说的话也会补上。在手机上归档或者删掉的对话不会自己冒回来，要它回来就在终端里用 `/paseo-bridge sync`。
 
-在终端里用 `/tree`（或者连按两下 Esc）退回，手机上也跟着退回。
+在终端里用 `/tree`（或者连按两下 Esc）退回，手机上也跟着退回。用 [pi-review](https://github.com/earendil-works/pi-review) 的 `/review` 另开一支审查时，审查的过程接在手机上原来的对话下面，`/end-review` 之后去掉。
 
 模型还在回答时从手机发消息，App 默认是插话：不打断，模型做完手上这一步就会看到。在 App 的设置里可以改成打断或者排队。电脑上的 `paseo send` 命令不一样，默认是打断。
 
@@ -49,6 +49,7 @@ Paseo 重启，或者对话闲置一小时被它断开，几秒后会自己接�
 
 - 手机上用斜杠命令时，命令自己弹出来的选单（比如 `/review`，写全参数也会再问一次在哪里审查）只在终端里显示，手机上没法选。模型的提问（ask_user_question）两边都有。
 - 对话开在终端里时，不能在手机上回退（rewind），用终端里的 `/tree`。
+- `/end-review` 带回来的总结只在终端里看得到，手机上能看到模型接着做了什么。
 - 在终端里用 `/tree` 跳到另一支，或者退回时 Paseo 没开，手机跟不上，会提醒用 `/paseo-bridge sync`。
 - 在终端里换了模型，手机上显示的模型名不会马上变，下次打开才更新。
 - 没装这个插件时，模型答到一半在手机上导入的对话，会一直缺那一轮的后半段：Paseo 只补整轮。在终端里打开它，用 `/paseo-bridge sync` 补全。
@@ -74,7 +75,7 @@ pi remove git:github.com/hejueyun/paseo-bridge-pi
 
 ## 测试
 
-pi 或 Paseo 升级以后可以跑一遍，看还能不能用。它用假模型和单独的文件夹，不占显卡，也不碰正在用的 pi 和 Paseo。需要 tmux、python3，还要装了 ask-user-question 插件：
+pi 或 Paseo 升级以后可以跑一遍，看还能不能用。它用假模型和单独的文件夹，不占显卡，也不碰正在用的 pi 和 Paseo。需要 tmux、python3，还要装了 ask-user-question 插件，装了 pi-review 的话也会测它：
 
 ```bash
 cd ~/.pi/agent/git/github.com/hejueyun/paseo-bridge-pi

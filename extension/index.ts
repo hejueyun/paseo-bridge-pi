@@ -625,18 +625,31 @@ export default function paseoBridge(pi: ExtensionAPI) {
     warn("手机上缺了这个对话的几句，输入 /paseo-bridge sync 补全");
   }
 
+  /**
+   * What the phone shows for a place in the session. /review (pi-review) works in a branch of its own that starts
+   * at the beginning, and notes where /end-review returns to: the phone keeps the conversation, with the review below.
+   */
+  function shown(leaf: string | null): any[] {
+    if (!leaf) return [];
+    const session = ctx!.sessionManager;
+    const branch: any[] = session.getBranch(leaf);
+    const review = branch.findLast((entry) => entry.type === "custom" && entry.customType === "review-session")?.data;
+    const origin: any[] = review?.active && review.originId ? session.getBranch(review.originId) : [];
+    return [...origin, ...branch.filter((entry) => !origin.some((other) => other.id === entry.id))];
+  }
+
   /** After a /tree in the terminal: Paseo drops the same messages. */
   async function cut(oldLeaf: string | null): Promise<void> {
     const session = ctx!.sessionManager;
     const agent = findAgent(session.getSessionFile() ?? "");
     const here = server;
     if (!here || !agent) return;
-    const before = oldLeaf ? session.getBranch(oldLeaf) : [];
-    const after = session.getBranch();
+    const before = shown(oldLeaf);
+    const after = shown(session.getLeafId());
     const without = (entries: any[], others: any[]) => entries.filter((entry) => entry.type === "message" && !others.some((other) => other.id === entry.id));
     const [gone, back] = [without(before, after), without(after, before)];
     if (!gone.length && !back.length) return;
-    const behind = () => warn("手机上没有跟着退回，输入 /paseo-bridge sync 让它跟上");
+    const behind = () => warn("手机上和这里不一样了，输入 /paseo-bridge sync 重新同步");
     // Paseo can only drop the end, from a user message on.
     if (back.length || gone[0].message.role !== "user" || !client || held || running || cutting) return behind();
     // Paseo must not hear of a new answer meanwhile: it would stop it for this.
@@ -781,8 +794,10 @@ export default function paseoBridge(pi: ExtensionAPI) {
     compacting = false;
     emit({ type: "compaction_end" });
   });
+  let reviewing = false; // this jump begins a /review: nothing is left behind
+  pi.on("session_before_tree", async (event) => void (reviewing = event.preparation.label === "code-review"));
   pi.on("session_tree", async (event) => {
-    if (!server) return;
+    if (!server || reviewing) return;
     // pi writes down where it went back to only with the next message. Until then the file still ends with what
     // was left, and Paseo, or a pi that opens it, would go on from there. Paseo's own rewind does the same.
     if (!event.summaryEntry) pi.appendEntry("paseo_rewind", {});
